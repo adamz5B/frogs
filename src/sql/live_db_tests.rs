@@ -435,6 +435,8 @@ mod oracle_live {
     #[tokio::test]
     #[ignore]
     async fn verify_full_against_the_plain_1521_listener_fails_within_the_probe_timeout() {
+        // oracle-rs builds its rustls config from the process-level provider, which `main()` installs and `cargo test` never runs.
+        crate::server::test_pki::ensure_crypto_provider();
         let driver = OracleDriver::connect(&settings(Some(json!({ "mode": "verify-full" })))).await.expect("builds");
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(super::super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS + 15), driver.probe())
             .await
