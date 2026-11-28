@@ -1353,6 +1353,22 @@ mod tests {
         assert_eq!(response.status(), 200);
     }
 
+    /// Tripwire for the request-body Content-Type gate: the console's "try it" sends a body, and a non-empty body
+    /// without a JSON Content-Type is refused with 415, so the console must keep setting it.
+    #[test]
+    fn the_embedded_docs_console_sets_a_json_content_type_whenever_it_sends_a_body() {
+        let body_at = DOCS_UI_HTML.find("init.body = raw;").expect("the console still sends a request body");
+        let set_at = DOCS_UI_HTML
+            .find(r#"headers["Content-Type"] = "application/json";"#)
+            .expect("the console must set a JSON Content-Type");
+        assert!(set_at < body_at, "the Content-Type is set in the same branch, before the body is attached");
+        let branch = &DOCS_UI_HTML[set_at..body_at];
+        assert!(
+            !branch.contains('}'),
+            "the Content-Type assignment and the body assignment are in the same block: {branch}"
+        );
+    }
+
     #[tokio::test]
     async fn docs_ui_page_serves_the_real_console_as_html() {
         let (doc, security) = no_docs_ui_state();

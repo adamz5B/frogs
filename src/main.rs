@@ -60,7 +60,11 @@ enum Command {
         config_refusal_exit: Option<u8>,
     },
     /// Stop the running server for the current project
-    Stop,
+    Stop {
+        /// Skip the check that the PID in .frogs/run.json still belongs to this project's frogs server
+        #[arg(long)]
+        force: bool,
+    },
     /// Register this project to run as an OS-managed service (systemd on
     /// Linux, launchd on macOS, a real Windows Service on Windows) —
     /// started immediately and set to start automatically going forward
@@ -309,7 +313,7 @@ fn main() {
         match cli.command {
             Command::Generate { role } => commands::generate::run(&cwd, role),
             Command::Run { service_managed, restart, .. } => commands::run::run(&cwd, service_managed, restart).await,
-            Command::Stop => commands::stop::run(&cwd),
+            Command::Stop { force } => commands::stop::run(&cwd, force),
             Command::Register {
                 name,
                 user,
@@ -431,7 +435,12 @@ mod tests {
 
     #[test]
     fn parses_stop() {
-        assert!(matches!(parse(&["stop"]), Command::Stop));
+        assert!(matches!(parse(&["stop"]), Command::Stop { force: false }));
+    }
+
+    #[test]
+    fn parses_stop_force() {
+        assert!(matches!(parse(&["stop", "--force"]), Command::Stop { force: true }));
     }
 
     #[test]

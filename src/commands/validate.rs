@@ -255,6 +255,19 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
         );
     }
 
+    if let Some(requested) = config.server.http_response_max_bytes
+        && !(crate::config::MIN_HTTP_RESPONSE_MAX_BYTES..=crate::config::MAX_HTTP_RESPONSE_MAX_BYTES).contains(&requested)
+    {
+        out.warning(
+            "config",
+            format!(
+                "server.json: httpResponseMaxBytes {requested} is outside {}..={} — it will be clamped at startup. Note the real memory cost of a response is its parsed size                  (several times the raw bytes) times the source's maxConcurrency times concurrent requests, not just the raw byte limit",
+                crate::config::MIN_HTTP_RESPONSE_MAX_BYTES,
+                crate::config::MAX_HTTP_RESPONSE_MAX_BYTES
+            ),
+        );
+    }
+
     validate_tls_lines(out, "config/server.json", &config.server.tls, &api_dir);
     if config.server.tls.client_auth.as_ref().is_some_and(|c| c.mode == ClientAuthMode::Required)
         && (config.server.features.readyz_check || config.server.features.metrics || config.server.docs_ui.mode != crate::config::DocsUiMode::Off)
@@ -1433,3 +1446,6 @@ mod m5_route_validate_tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod http_limit_tests;

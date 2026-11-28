@@ -394,3 +394,48 @@ fn the_same_secured_operation_is_not_a_web_refusal_when_the_project_has_no_web_r
     filed.endpoint("admin", "get", Some("a"));
     assert!(load_openapi_for_startup_with(&filed.root, &filed.server(), &filed.tree(), BOTH_ROLES).is_ok());
 }
+
+// ------------------------------------------------------------------- request-body Content-Type gate
+
+async fn served_post(fx: &Fx, content_type: &str, body: &str) -> (u16, serde_json::Value) {
+    let config = Config::load(&fx.root.join("api")).unwrap();
+    let (router, _server) = assemble_api_router(&fx.root, config, Arc::new(HashMap::new()), None, None, fx.tree()).await.unwrap();
+    let addr = crate::server::spawn_served(router, false).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/things"))
+        .header("content-type", content_type)
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn an_assembled_router_answers_a_text_plain_body_with_415_from_the_runtime_default_registry() {
+    let fx = Fx::new(QUIET, NO_PATHS);
+    fx.endpoint("things", "post", None);
+    let (status, body) = served_post(&fx, "text/plain", "{}").await;
+    assert_eq!(status, 415);
+    assert_eq!(body["name"], "request.unsupported_media_type");
+    let (status, body) = served_post(&fx, "application/json", "{").await;
+    assert_eq!(status, 400);
+    assert_eq!(body["name"], "request.malformed_body");
+}
+
+#[tokio::test]
+async fn a_project_registry_entry_for_a_body_refusal_code_wins_over_the_runtime_default() {
+    let fx = Fx::new(QUIET, NO_PATHS);
+    fx.endpoint("things", "post", None);
+    std::fs::write(
+        fx.root.join("api/config/errors/x.json"),
+        r#"{ "request.malformed_body": { "httpStatus": 422, "exposeDetail": false } }"#,
+    )
+    .unwrap();
+    let (status, body) = served_post(&fx, "application/json", "{").await;
+    assert_eq!(status, 422);
+    assert_eq!(body["name"], "request.malformed_body");
+    assert!(body.get("detail").is_none(), "the project's exposeDetail:false wins: {body}");
+    let (status, _) = served_post(&fx, "text/plain", "{}").await;
+    assert_eq!(status, 415, "the other code keeps its runtime default");
+}

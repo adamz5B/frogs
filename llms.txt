@@ -268,6 +268,14 @@ via `json_each(:ids)`; a mixed-element-type array falls back to JSON text
 on Postgres too) — or to an HTTP body's bare `"{{name}}"` template as real
 JSON.
 
+A request body must be sent with `Content-Type: application/json` (or
+`application/*+json`, e.g. `application/merge-patch+json`) and be valid JSON:
+a wrong, missing or repeated Content-Type is refused `415`
+`request.unsupported_media_type`, invalid JSON `400` `request.malformed_body`.
+A literal `null` body is accepted. An empty body (zero bytes) is accepted
+whatever the Content-Type and binds as null. Example:
+`curl -X POST -H 'Content-Type: application/json' -d '{"maker":"Honda","model":"Civic","year":2020}' http://localhost:8080/cars`
+
 ## HTTP source file: `datasources/http/<name>.json`
 
 ```json
@@ -293,6 +301,13 @@ JSON.
   for `{"data": {...}}`.
 - Secrets are always `*Env` — an environment variable **name**, never an
   inline value, so datasource files stay safe to commit.
+- Redirects are **not followed**: any 3xx answer fails the source with a
+  `datasource.http.upstream_error` whose message names the redirect target's
+  origin (scheme/host/port only). Update the request file's `url` to the
+  final location (e.g. the https URL, or the one with the trailing slash).
+- Responses larger than `httpResponseMaxBytes` (default 10 MiB, see
+  `config/server.json`) are refused with `datasource.http.response_too_large`
+  (502), checked from `Content-Length` and again while streaming the body.
 
 ## Security: schemes + verifiers
 
@@ -350,9 +365,12 @@ this list:
 violation specifically, detected via the driver's own portable error
 classification — same on Postgres and SQLite), `datasource.sql.not_found`,
 `datasource.http.timeout`, `datasource.http.not_found`,
-`datasource.http.upstream_error`, `auth.invalid_credentials`,
+`datasource.http.upstream_error`, `datasource.http.response_too_large` (502),
+`auth.invalid_credentials`,
 `auth.verifier_unavailable`, `validation.missing_parameter`,
-`validation.invalid_type`, `unexpected.error` (the catch-all, always
+`validation.invalid_type`, `request.unsupported_media_type` (415) and
+`request.malformed_body` (400) (both checked before security, independent
+of `requestValidation`), `unexpected.error` (the catch-all, always
 implicitly present even with an empty `config/errors/`). A code with no
 entry in the canonical registry falls back to its own matching entry in
 `config/errors.discovered.json` (see below) if one exists, then finally to
@@ -424,6 +442,9 @@ with defaults on first run, so in practice it always exists.
   the security check, before any source runs. Failure → `400` with
   `validation.missing_parameter`/`validation.invalid_type`. Not full JSON
   Schema: `oneOf`/`anyOf`/`pattern`/`min`/`max`/`nullable` aren't checked.
+  Separately, and always (this flag does not switch it off), a non-empty
+  request body's media type (JSON required) and JSON syntax are checked
+  before authentication.
 - `features.rateLimiting` + `rateLimit`: a single **global** (whole-process,
   not per-client) token bucket. `burst` = starting/max tokens, `requestsPerSecond`
   = refill rate. Exceeded → `429` with a `Retry-After` header. An individual
@@ -482,6 +503,10 @@ with defaults on first run, so in practice it always exists.
 - `apiRoot`: URL prefix the whole API mounts under (e.g. `/api`) — matters
   when a project serves both an API and static content from one process,
   so they don't collide on the same paths.
+- `httpResponseMaxBytes` (default 10485760 = 10 MiB; clamped to
+  1024..=268435456): the largest HTTP-source response body accepted. The real
+  memory cost is the parsed size (several times the raw bytes) times a
+  source's `maxConcurrency` times concurrent requests.
 
 ## Static content: `webserve.json`
 

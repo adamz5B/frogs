@@ -78,7 +78,7 @@ pub async fn verify(
     drivers: &HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &Path,
     http_root: &Path,
-    http_client: &reqwest::Client,
+    http_client: &crate::http::HttpClient,
     headers: &HeaderMap,
     client_cert: Option<&ClientCertIdentity>,
     cache: &VerifierCache,
@@ -255,7 +255,7 @@ async fn run_sql(
 
 async fn run_http(
     http_root: &Path,
-    client: &reqwest::Client,
+    client: &crate::http::HttpClient,
     request: &str,
     bound: &HashMap<String, SqlValue>,
     headers: &HeaderMap,
@@ -413,7 +413,7 @@ mod tests {
         );
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let result = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -444,7 +444,7 @@ mod tests {
         );
 
         let headers = headers_with("X-Api-Key", "inactive-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -470,7 +470,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: false }));
 
         let headers = headers_with("X-Api-Key", "no-such-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -497,7 +497,7 @@ mod tests {
 
         // No X-Api-Key header sent at all — the unauthenticated-request case.
         let headers = HeaderMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -523,7 +523,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -548,7 +548,7 @@ mod tests {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -612,7 +612,7 @@ mod tests {
         };
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
 
         let ok_headers = headers_with("Authorization", "good-token");
@@ -693,7 +693,7 @@ mod tests {
         };
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
 
         for _ in 0..3 {
@@ -757,7 +757,7 @@ mod tests {
             mtls: None,
             scopes_path: None,
         };
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
 
         // Prime the cache for "good-key".
@@ -864,7 +864,7 @@ mod tests {
         };
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
 
         // Not a real token at all — crafted only to append a second query
@@ -922,7 +922,7 @@ mod tests {
             axum::http::HeaderValue::from_bytes(&[0xFF, 0xFE, 0xFD]).unwrap(),
         );
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let err = verify(
             "apiKeyAuth",
             &sql_verifier(),
@@ -983,7 +983,7 @@ mod tests {
         };
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
 
         for _ in 0..3 {
@@ -1074,7 +1074,7 @@ mod tests {
         };
 
         let headers = headers_with("X-Api-Key", "good-key");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let cache = VerifierCache::new();
         let tiny_call_timeout = NonZeroU64::new(20).unwrap();
 
@@ -1201,3 +1201,6 @@ mod tests {
 
 #[cfg(test)]
 mod mtls_tests;
+
+#[cfg(test)]
+mod http_hardening_tests;

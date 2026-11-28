@@ -165,7 +165,7 @@ pub async fn resolve_sources(
     drivers: &HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &Path,
     http_root: &Path,
-    http_client: &reqwest::Client,
+    http_client: &crate::http::HttpClient,
     path_params: &HashMap<String, String>,
     query_params: &HashMap<String, String>,
     body: &Value,
@@ -223,7 +223,7 @@ fn resolve_one<'a>(
     drivers: &'a HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &'a Path,
     http_root: &'a Path,
-    http_client: &'a reqwest::Client,
+    http_client: &'a crate::http::HttpClient,
     headers: &'a HeaderMap,
     path_params: &'a HashMap<String, String>,
     query_params: &'a HashMap<String, String>,
@@ -432,7 +432,7 @@ async fn run_source_row(
     drivers: &HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &Path,
     http_root: &Path,
-    http_client: &reqwest::Client,
+    http_client: &crate::http::HttpClient,
     services: &HashMap<String, String>,
     headers: &HeaderMap,
     path_params: &HashMap<String, String>,
@@ -517,7 +517,7 @@ async fn resolve_nested_many<'a>(
     drivers: &'a HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &'a Path,
     http_root: &'a Path,
-    http_client: &'a reqwest::Client,
+    http_client: &'a crate::http::HttpClient,
     headers: &'a HeaderMap,
     path_params: &'a HashMap<String, String>,
     query_params: &'a HashMap<String, String>,
@@ -823,7 +823,7 @@ async fn run_sql_source(
 async fn run_http_source(
     services: &HashMap<String, String>,
     http_root: &Path,
-    client: &reqwest::Client,
+    client: &crate::http::HttpClient,
     request: &str,
     cardinality: Cardinality,
     parameters: &[Parameter],
@@ -1334,7 +1334,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let path_params = HashMap::from([("vin".to_string(), "1HGCM82633A004352".to_string())]);
         let resolved = resolve_sources(
             &endpoint,
@@ -1373,7 +1373,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         let resolved = resolve_sources(
             &endpoint,
@@ -1410,7 +1410,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         let resolved = resolve_sources(
             &endpoint,
@@ -1492,7 +1492,7 @@ mod tests {
         }"#;
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1525,7 +1525,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1555,7 +1555,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1599,7 +1599,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1628,7 +1628,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: false }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1684,7 +1684,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1746,7 +1746,7 @@ mod tests {
         services.insert("pricing".to_string(), format!("http://{addr}"));
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &services,
@@ -1815,7 +1815,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1858,7 +1858,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1899,7 +1899,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: false }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1945,7 +1945,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -1995,7 +1995,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2038,7 +2038,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let path_params = HashMap::from([("vin".to_string(), "AAA".to_string())]);
         let resolved = resolve_sources(
             &endpoint,
@@ -2103,7 +2103,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2146,7 +2146,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2200,7 +2200,7 @@ mod tests {
         }"#;
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2243,7 +2243,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let path_params = HashMap::from([("vin".to_string(), "AAA".to_string())]);
         let resolved = resolve_sources(
             &endpoint,
@@ -2296,7 +2296,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2354,7 +2354,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2402,7 +2402,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2433,7 +2433,7 @@ mod tests {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2470,7 +2470,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: false }));
 
         let root = temp_project_root(); // only creates db/q.sql, not does_not_exist.sql
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2521,7 +2521,7 @@ mod tests {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
         let root_http = root.join("http");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2595,7 +2595,7 @@ mod tests {
         );
 
         let path_params = HashMap::from([("vin".to_string(), "1HGCM82633A004352".to_string())]);
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2900,7 +2900,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(RecordingDriver { received: received.clone() }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -2974,7 +2974,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3039,7 +3039,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(RecordingDriver { received: received.clone() }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let body = serde_json::json!({ "maker": "Honda" });
         let resolved = resolve_sources(
             &endpoint,
@@ -3106,7 +3106,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(RecordingDriver { received: received.clone() }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let body = serde_json::json!({ "items": [{ "maker": "Honda" }, { "maker": "Ford" }] });
         resolve_sources(
             &endpoint,
@@ -3171,7 +3171,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(RecordingDriver { received: received.clone() }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let body = serde_json::json!({ "ids": [1, 2, 3] });
         resolve_sources(
             &endpoint,
@@ -3286,7 +3286,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(RecordingDriver { received: received.clone() }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         // Caller sends an absurdly high limit and no offset at all.
         let query_params = HashMap::from([("limit".to_string(), "999999999".to_string())]);
         resolve_sources(
@@ -3340,7 +3340,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(PanicsIfCalledDriver));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let mut mocks = HashMap::new();
         mocks.insert("car".to_string(), MockOutcome::Success(serde_json::json!({ "vin": "MOCKED-VIN" })));
 
@@ -3372,7 +3372,7 @@ mod tests {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new(); // no "db" connection at all — proves the mock never needs one
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let mut mocks = HashMap::new();
         mocks.insert("car".to_string(), MockOutcome::Fail("datasource.sql.connection_failed".to_string()));
 
@@ -3405,7 +3405,7 @@ mod tests {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let mut mocks = HashMap::new();
         mocks.insert("pricing".to_string(), MockOutcome::Fail("datasource.http.timeout".to_string()));
 
@@ -3462,7 +3462,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let path_params = HashMap::from([("vin".to_string(), "1HGCM82633A004352".to_string())]);
         let mut mocks = HashMap::new();
         mocks.insert("pricing".to_string(), MockOutcome::Success(serde_json::json!({ "amount": 24500 })));
@@ -3505,7 +3505,7 @@ mod tests {
         // bypass real execution, this would fail trying to read the file.
         let root = temp_project_root();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let mut mocks = HashMap::new();
         mocks.insert("pricing".to_string(), MockOutcome::Success(serde_json::json!({ "amount": 100 })));
 
@@ -3589,7 +3589,7 @@ mod tests {
         );
 
         let root_http = root.join("http");
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3671,7 +3671,7 @@ mod tests {
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
 
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3718,7 +3718,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: false }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3764,7 +3764,7 @@ mod tests {
         // first, this would still pass by accident. It's only a meaningful
         // proof together with the unmocked-chain test above.
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let mut mocks = HashMap::new();
         mocks.insert("car".to_string(), MockOutcome::Success(serde_json::json!({ "vin": "MOCKED-VIN" })));
         mocks.insert("pricing".to_string(), MockOutcome::Success(serde_json::json!({ "echoedVin": "MOCKED-VIN" })));
@@ -3809,7 +3809,7 @@ mod tests {
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3877,7 +3877,7 @@ mod tests {
         )
         .unwrap();
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -3943,7 +3943,7 @@ mod tests {
         headers.insert("x-api-key", "secret-123".parse().unwrap());
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4009,7 +4009,7 @@ mod tests {
         }"#;
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
 
         // First: the caller genuinely sends the header.
         let mut headers = HeaderMap::new();
@@ -4118,7 +4118,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB", "CCC"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4198,7 +4198,7 @@ mod tests {
             MockOutcome::Success(serde_json::json!([{ "vin": "AAA" }, { "vin": "BBB" }, { "vin": "CCC" }])),
         );
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4262,7 +4262,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB", "CCC"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4336,7 +4336,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4414,7 +4414,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["A", "B", "C", "D", "E", "F"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4473,7 +4473,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4537,7 +4537,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&[]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4606,7 +4606,7 @@ mod tests {
         // failure.
         drivers.insert("db".to_string(), Box::new(FakeDriver { rows: vec![], fail: true }));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4696,7 +4696,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4768,7 +4768,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4837,7 +4837,7 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB"]));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4900,7 +4900,7 @@ mod tests {
         let mut mocks = HashMap::new();
         mocks.insert("pricing".to_string(), MockOutcome::Success(serde_json::json!({ "amount": 42 })));
 
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -4988,7 +4988,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -5028,7 +5028,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         // The project-wide default (`test_call_timeout()`, 5s) is generous —
         // only the source's own, much tighter 20ms `callTimeoutMs` should be
         // able to fire here.
@@ -5071,7 +5071,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         // The project-wide default handed in here (20ms) is too tight for
         // this 100ms call — only the source's own, more generous 500ms
         // `callTimeoutMs` lets it succeed.
@@ -5110,7 +5110,7 @@ mod tests {
         );
 
         let root = temp_project_root();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let resolved = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -5161,7 +5161,7 @@ mod tests {
         }"#;
         let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let client = reqwest::Client::new();
+        let client = crate::http::HttpClient::for_tests();
         let failure = resolve_sources(
             &endpoint,
             &HashMap::new(),
@@ -5186,5 +5186,210 @@ mod tests {
             "message should mention the configured timeout: {}",
             failure.cause.message()
         );
+    }
+
+    // ---- HTTP client hardening (response cap, refused redirects) ----------------------------------
+
+    async fn spawn_app(app: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    async fn resolve_with_client(
+        endpoint: &EndpointFile,
+        root: &Path,
+        drivers: &HashMap<String, Box<dyn SqlDriver>>,
+        client: &crate::http::HttpClient,
+    ) -> Result<ResolvedSources, SourceFailure> {
+        resolve_sources(
+            endpoint,
+            &HashMap::new(),
+            drivers,
+            root,
+            &root.join("http"),
+            client,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Value::Null,
+            "",
+            &HashMap::new(),
+            &HeaderMap::new(),
+            test_call_timeout(),
+        )
+        .await
+    }
+
+    fn oversized_json_response() -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let mut body = br#"{"amount":1}"#.to_vec();
+        body.resize(2000, b' ');
+        ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response()
+    }
+
+    fn nested_pricing_source(optional: bool) -> String {
+        format!(
+            r#"{{
+                "type": "http", "request": "pricing.json",
+                "allowNestedMany": true, "maxConcurrency": 2, "maxRows": 10, "optional": {optional},
+                "parameters": [{{ "name": "vin", "from": "sources.cars[].vin" }}]
+            }}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_nested_many_row_whose_upstream_exceeds_the_response_cap_fails_a_non_optional_source_as_response_too_large() {
+        use axum::routing::get;
+
+        let app = axum::Router::new().route("/price", get(|| async { oversized_json_response() }));
+        let addr = spawn_app(app).await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+
+        let endpoint: EndpointFile = serde_json::from_str(&cars_endpoint_json(&nested_pricing_source(false))).unwrap();
+        let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
+        drivers.insert("db".to_string(), cars_driver(&["AAA"]));
+
+        let failure = resolve_with_client(&endpoint, &root, &drivers, &crate::http::HttpClient::for_tests_with_limit(1024))
+            .await
+            .expect_err("a 2000-byte upstream body exceeds the 1 KiB cap");
+        assert_eq!(failure.source_name, "pricing");
+        assert_eq!(failure.cause.code(), "datasource.http.response_too_large");
+    }
+
+    #[tokio::test]
+    async fn the_same_oversized_nested_many_row_under_optional_true_has_no_merged_key_and_the_request_succeeds() {
+        use axum::routing::get;
+
+        let app = axum::Router::new().route("/price", get(|| async { oversized_json_response() }));
+        let addr = spawn_app(app).await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+
+        let endpoint: EndpointFile = serde_json::from_str(&cars_endpoint_json(&nested_pricing_source(true))).unwrap();
+        let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
+        drivers.insert("db".to_string(), cars_driver(&["AAA", "BBB"]));
+
+        let resolved = resolve_with_client(&endpoint, &root, &drivers, &crate::http::HttpClient::for_tests_with_limit(1024))
+            .await
+            .expect("optional: true must degrade per row");
+        let Some(Some(Value::Array(rows))) = resolved.get("cars") else {
+            panic!("expected sources.cars to resolve to an array")
+        };
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(row.get("pricing").is_none(), "an oversized row must have no merged key: {row}");
+            assert!(row.get("vin").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nested_many_row_within_the_cap_still_merges_when_the_cap_is_set() {
+        use axum::routing::get;
+
+        let app = axum::Router::new().route("/price", get(|| async { axum::Json(serde_json::json!({ "amount": 100 })) }));
+        let addr = spawn_app(app).await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+
+        let endpoint: EndpointFile = serde_json::from_str(&cars_endpoint_json(&nested_pricing_source(false))).unwrap();
+        let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
+        drivers.insert("db".to_string(), cars_driver(&["AAA"]));
+
+        let resolved = resolve_with_client(&endpoint, &root, &drivers, &crate::http::HttpClient::for_tests_with_limit(1024))
+            .await
+            .unwrap();
+        let Some(Some(Value::Array(rows))) = resolved.get("cars") else { panic!() };
+        assert_eq!(rows[0]["pricing"]["amount"], 100);
+    }
+
+    /// A redirecting upstream plus the counter of its (never-to-be-contacted) redirect target.
+    async fn redirecting_upstream() -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::get;
+
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = target_hits.clone();
+        let target = spawn_app(axum::Router::new().fallback(get(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({ "amount": 1 }))
+            }
+        })))
+        .await;
+        let location = format!("http://{target}/landed");
+        let upstream = spawn_app(axum::Router::new().fallback(get(move || {
+            let location = location.clone();
+            async move { (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, location)]) }
+        })))
+        .await;
+        (upstream, target_hits)
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_source_that_redirects_fails_as_upstream_error_and_the_target_is_never_contacted() {
+        let (addr, target_hits) = redirecting_upstream().await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+        let json = r#"{
+            "operationId": "test",
+            "sources": { "pricing": { "type": "http", "request": "pricing.json", "onError": 502, "optional": false } },
+            "response": { "price": "sources.pricing.amount" }
+        }"#;
+        let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
+        let failure = resolve_with_client(&endpoint, &root, &HashMap::new(), &crate::http::HttpClient::for_tests())
+            .await
+            .expect_err("a redirect is an upstream failure, not something to follow");
+        assert_eq!(failure.cause.code(), "datasource.http.upstream_error");
+        assert_eq!(failure.on_error, Some(502));
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_optional_http_source_that_redirects_degrades_to_null_like_any_other_upstream_error() {
+        let (addr, target_hits) = redirecting_upstream().await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+        let json = r#"{
+            "operationId": "test",
+            "sources": { "pricing": { "type": "http", "request": "pricing.json", "onError": 502, "optional": true } },
+            "response": { "price": "sources.pricing.amount" }
+        }"#;
+        let endpoint: EndpointFile = serde_json::from_str(json).unwrap();
+        let resolved = resolve_with_client(&endpoint, &root, &HashMap::new(), &crate::http::HttpClient::for_tests())
+            .await
+            .expect("optional: true must degrade");
+        assert_eq!(build_response(&endpoint, &resolved)["price"], Value::Null);
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_source_over_the_response_cap_fails_as_response_too_large_and_an_optional_one_degrades() {
+        use axum::routing::get;
+
+        let app = axum::Router::new().route("/price", get(|| async { oversized_json_response() }));
+        let addr = spawn_app(app).await;
+        let root = temp_project_root();
+        std::fs::write(root.join("http/pricing.json"), format!(r#"{{ "method": "GET", "url": "http://{addr}/price" }}"#)).unwrap();
+        let client = crate::http::HttpClient::for_tests_with_limit(1024);
+        for optional in [false, true] {
+            let json = format!(
+                r#"{{
+                    "operationId": "test",
+                    "sources": {{ "pricing": {{ "type": "http", "request": "pricing.json", "onError": 502, "optional": {optional} }} }},
+                    "response": {{ "price": "sources.pricing.amount" }}
+                }}"#
+            );
+            let endpoint: EndpointFile = serde_json::from_str(&json).unwrap();
+            let outcome = resolve_with_client(&endpoint, &root, &HashMap::new(), &client).await;
+            if optional {
+                assert_eq!(build_response(&endpoint, &outcome.expect("optional degrades"))["price"], Value::Null);
+            } else {
+                assert_eq!(outcome.expect_err("non-optional fails").cause.code(), "datasource.http.response_too_large");
+            }
+        }
     }
 }

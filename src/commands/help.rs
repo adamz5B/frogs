@@ -12,7 +12,7 @@ USAGE:
 COMMANDS:
     generate       Generate datasource stub/reference files from openapi.yaml
     run            Start the server for the current project (--restart restarts a registered service)
-    stop           Stop the running server for the current project
+    stop           Stop the running server for the current project (--force skips the PID ownership check)
     register       Register this project as an OS-managed service (systemd/launchd/Windows Service)
     unregister     Remove this project's OS-managed service registration
     test           Serve the API as a mock server from *.test.json mocks, or record a new case

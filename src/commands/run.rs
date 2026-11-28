@@ -141,20 +141,48 @@ pub async fn run_direct_with_shutdown(root: &Path, shutdown: impl std::future::F
 /// (`frogs run`, `frogs test`) makes before touching a port: exits the
 /// process if `.frogs/run.json` names a live PID, cleans up a stale one.
 pub(crate) fn refuse_if_already_running(root: &Path) -> io::Result<()> {
-    if let Some(existing) = pidfile::read(root)? {
-        if pidfile::is_alive(existing.pid) {
-            eprintln!(
-                "error: a server is already running for this project (pid {}, port {}) — \
-                 run `frogs stop` first",
-                existing.pid, existing.port
-            );
+    match check_already_running_with(root, &pidfile::is_frogs_name)? {
+        RunCheck::Clear => Ok(()),
+        RunCheck::Refuse(message) => {
+            eprintln!("{message}");
             std::process::exit(1);
         }
+    }
+}
+
+pub(crate) enum RunCheck {
+    Clear,
+    Refuse(String),
+}
+
+pub(crate) fn check_already_running_with(root: &Path, name_ok: &dyn Fn(&str) -> bool) -> io::Result<RunCheck> {
+    let Some(existing) = pidfile::read(root)? else {
+        return Ok(RunCheck::Clear);
+    };
+    if !pidfile::is_alive(existing.pid) {
         // Stale from a previous run that didn't get to clean up after
         // itself (e.g. killed rather than stopped via `frogs stop`).
         pidfile::remove(root)?;
+        return Ok(RunCheck::Clear);
     }
-    Ok(())
+    match pidfile::ownership_with(&existing, chrono::Utc::now(), name_ok) {
+        pidfile::Ownership::Ours => Ok(RunCheck::Refuse(format!(
+            "error: a server is already running for this project (pid {}, port {}) — run `frogs stop` first",
+            existing.pid, existing.port
+        ))),
+        pidfile::Ownership::Unknown { reason } => Ok(RunCheck::Refuse(format!(
+            "error: pid {} from {} is alive and can't be confirmed as a frogs server: {reason}. \
+             If no frogs server is running for this project, delete {}",
+            existing.pid,
+            pidfile::path(root).display(),
+            pidfile::path(root).display()
+        ))),
+        pidfile::Ownership::NotOurs { reason } => {
+            println!("note: removing stale run file — {reason}");
+            pidfile::remove(root)?;
+            Ok(RunCheck::Clear)
+        }
+    }
 }
 
 async fn run_api(root: &Path, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> io::Result<()> {
@@ -843,6 +871,13 @@ pub(crate) async fn assemble_api_router_with(
         );
     }
     errors.insert_if_absent(
+        "datasource.http.response_too_large",
+        crate::errors::ErrorDefinition {
+            http_status: 502,
+            expose_detail: false,
+        },
+    );
+    errors.insert_if_absent(
         "auth.insufficient_scope",
         crate::errors::ErrorDefinition {
             http_status: 403,
@@ -856,6 +891,15 @@ pub(crate) async fn assemble_api_router_with(
             expose_detail: false,
         },
     );
+    for (code, http_status) in crate::endpoint::BODY_REFUSAL_DEFAULTS {
+        errors.insert_if_absent(
+            code,
+            crate::errors::ErrorDefinition {
+                http_status,
+                expose_detail: true,
+            },
+        );
+    }
     let errors = std::sync::Arc::new(errors);
     // Deliberately a subset of the caller's own `check_route_table` (no web/control-plane extras): a second line of defence for callers that skip it, never the place web or control-plane routing is decided.
     check_route_table_logging(&config.server, &endpoint_tree, RootExtras::default(), "", false)?;
@@ -894,6 +938,10 @@ pub(crate) async fn assemble_api_router_with(
             config.server.rate_limit.burst,
         ))
     });
+    let http_client = crate::http::build_http_client(&crate::http::HttpClientSettings {
+        max_response_bytes: config.server.effective_http_response_max_bytes(),
+    })
+    .map_err(|e| io::Error::other(format!("could not build the HTTP source client: {e}")))?;
     let built = crate::endpoint::build_routes(
         &api_dir,
         &endpoint_tree,
@@ -913,6 +961,7 @@ pub(crate) async fn assemble_api_router_with(
         method_case,
         verifier_cache,
         discovery_memory_only,
+        http_client,
     );
     let crate::endpoint::BuiltRoutes {
         router: endpoint_router,
@@ -2950,7 +2999,104 @@ mod symlink_tests;
 mod route_tests;
 
 #[cfg(test)]
+mod http_hardening_tests;
+
+#[cfg(test)]
 mod ref_tests;
 
 #[cfg(test)]
 mod mcp_tests;
+
+#[cfg(test)]
+mod already_running_tests {
+    use super::*;
+    use crate::server::pidfile::{self, RunInfo};
+    use chrono::{TimeDelta, Utc};
+
+    fn temp_project() -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "frogs-run-already-test-{}-{}-{n}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    struct Foreign(std::process::Child);
+
+    impl Drop for Foreign {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_foreign() -> Foreign {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        Foreign(cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap())
+    }
+
+    fn write_info(root: &Path, pid: u32, started_at: chrono::DateTime<Utc>) {
+        pidfile::write(root, &RunInfo { pid, port: 8080, started_at }).unwrap();
+    }
+
+    fn check(root: &Path) -> RunCheck {
+        check_already_running_with(root, &pidfile::is_frogs_name).unwrap()
+    }
+
+    #[test]
+    fn a_pid_reused_by_a_foreign_process_clears_the_check_and_removes_the_file_without_touching_it() {
+        let root = temp_project();
+        let child = spawn_foreign();
+        write_info(&root, child.0.id(), Utc::now() - TimeDelta::hours(1));
+
+        assert!(matches!(check(&root), RunCheck::Clear));
+        assert!(pidfile::read(&root).unwrap().is_none());
+        assert!(pidfile::is_alive(child.0.id()));
+    }
+
+    #[test]
+    fn a_genuine_frogs_named_process_matching_the_run_file_refuses_and_keeps_the_file() {
+        let root = temp_project();
+        let child = pidfile::sleeper_support::spawn_frogs_named_child();
+        write_info(&root, child.0.id(), Utc::now() + TimeDelta::seconds(1));
+
+        match check(&root) {
+            RunCheck::Refuse(msg) => assert!(msg.contains("already running"), "{msg}"),
+            RunCheck::Clear => panic!("expected Refuse"),
+        }
+        assert!(pidfile::read(&root).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_frogs_named_process_that_started_long_after_the_run_file_refuses_and_keeps_the_file() {
+        let root = temp_project();
+        let child = pidfile::sleeper_support::spawn_frogs_named_child();
+        write_info(&root, child.0.id(), Utc::now() - TimeDelta::hours(1));
+
+        assert!(matches!(check(&root), RunCheck::Refuse(_)));
+        assert!(pidfile::read(&root).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_dead_pid_clears_the_check_and_removes_the_stale_file() {
+        let root = temp_project();
+        write_info(&root, u32::MAX, Utc::now());
+        assert!(matches!(check(&root), RunCheck::Clear));
+        assert!(pidfile::read(&root).unwrap().is_none());
+    }
+}

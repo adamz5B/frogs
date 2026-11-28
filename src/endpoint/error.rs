@@ -61,6 +61,7 @@ impl SourceErrorCause {
             SourceErrorCause::NotFound => "datasource.sql.not_found",
             SourceErrorCause::Http(HttpError::Request(_)) => "datasource.http.timeout",
             SourceErrorCause::Http(HttpError::UpstreamStatus(404)) => "datasource.http.not_found",
+            SourceErrorCause::Http(HttpError::ResponseTooLarge { .. }) => "datasource.http.response_too_large",
             SourceErrorCause::Http(_) => "datasource.http.upstream_error",
             SourceErrorCause::Config(_) => "unexpected.error",
             SourceErrorCause::Mocked(code) => code,
@@ -134,6 +135,54 @@ mod tests {
     #[test]
     fn classifies_other_http_upstream_statuses_generically() {
         assert_eq!(SourceErrorCause::Http(HttpError::UpstreamStatus(500)).code(), "datasource.http.upstream_error");
+    }
+
+    #[test]
+    fn classifies_an_oversized_upstream_response_as_response_too_large() {
+        let cause = SourceErrorCause::Http(HttpError::ResponseTooLarge { limit: 1024 });
+        assert_eq!(cause.code(), "datasource.http.response_too_large");
+        assert!(cause.message().contains("1024"), "{}", cause.message());
+    }
+
+    #[test]
+    fn classifies_a_refused_redirect_and_an_unreadable_body_as_a_generic_upstream_error() {
+        let with_target = HttpError::Redirected {
+            status: 302,
+            target_origin: Some("http://elsewhere.invalid".to_string()),
+        };
+        let without_target = HttpError::Redirected {
+            status: 307,
+            target_origin: None,
+        };
+        assert_eq!(SourceErrorCause::Http(with_target).code(), "datasource.http.upstream_error");
+        assert_eq!(SourceErrorCause::Http(without_target).code(), "datasource.http.upstream_error");
+        assert_eq!(SourceErrorCause::Http(HttpError::BodyRead("reset".into())).code(), "datasource.http.upstream_error");
+    }
+
+    #[test]
+    fn the_other_http_errors_keep_their_existing_codes() {
+        assert_eq!(SourceErrorCause::Http(HttpError::Request("x".into())).code(), "datasource.http.timeout");
+        assert_eq!(SourceErrorCause::Http(HttpError::UpstreamStatus(404)).code(), "datasource.http.not_found");
+        assert_eq!(SourceErrorCause::Http(HttpError::UpstreamStatus(503)).code(), "datasource.http.upstream_error");
+        assert_eq!(SourceErrorCause::Http(HttpError::InvalidJson("x".into())).code(), "datasource.http.upstream_error");
+        assert_eq!(
+            SourceErrorCause::Http(HttpError::NotAnArray("an object".into())).code(),
+            "datasource.http.upstream_error"
+        );
+        assert_eq!(
+            SourceErrorCause::Http(HttpError::ResponsePathNotFound("p".into())).code(),
+            "datasource.http.upstream_error"
+        );
+    }
+
+    #[test]
+    fn a_redirect_message_names_the_target_origin_but_the_classification_does_not() {
+        let cause = SourceErrorCause::Http(HttpError::Redirected {
+            status: 301,
+            target_origin: Some("http://elsewhere.invalid".to_string()),
+        });
+        assert!(cause.message().contains("http://elsewhere.invalid"));
+        assert!(!cause.code().contains("elsewhere"));
     }
 
     #[test]

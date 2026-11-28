@@ -155,8 +155,9 @@ tower-service = "0.3"
 # footprint as small as reasonably possible.
 windows-service = "0.7.0"
 # Already in the tree through windows-service (same 0.52 line, so no new package): `webserve::deny` asks the
-# OS for a file's identity (volume serial + file index) to catch hard links to protected files.
-windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+# OS for a file's identity (volume serial + file index) to catch hard links to protected files, and
+# `pidfile::ownership` asks it for a process's creation time and image name.
+windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Generates a self-signed cert + key entirely in-memory at test time — no

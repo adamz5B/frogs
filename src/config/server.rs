@@ -39,6 +39,11 @@ fn default_source_call_timeout_ms() -> NonZeroU64 {
 /// stated: the two bound different mechanisms.
 pub const MAX_SOURCE_CALL_TIMEOUT_MS: u64 = 300_000;
 
+/// `httpResponseMaxBytes` default, floor and ceiling; see `ServerConfig::effective_http_response_max_bytes`.
+pub const DEFAULT_HTTP_RESPONSE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub const MIN_HTTP_RESPONSE_MAX_BYTES: u64 = 1024;
+pub const MAX_HTTP_RESPONSE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Token-bucket parameters for `features.rateLimiting` — a single shared
 /// bucket for the whole process (not one per client), a deliberate scope
 /// choice: fair per-client throttling needs real client-IP plumbing (harder
@@ -450,6 +455,10 @@ pub struct ServerConfig {
     /// directly: go through `effective_verifier_cache_max_entries`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_cache_max_entries: Option<u64>,
+    /// Largest upstream HTTP-source response body accepted, in bytes. Never read
+    /// directly: go through `effective_http_response_max_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_response_max_bytes: Option<u64>,
     /// Not part of the original design doc (which never pins down a port) —
     /// a sensible default so `frogs run` has somewhere to bind.
     #[serde(default = "default_port")]
@@ -523,6 +532,7 @@ impl Default for ServerConfig {
             logging: LoggingConfig::default(),
             source_call_timeout_ms: default_source_call_timeout_ms(),
             verifier_cache_max_entries: None,
+            http_response_max_bytes: None,
             port: 8080,
             api_root: String::new(),
             strict_open_api: Some(false),
@@ -598,6 +608,19 @@ impl ServerConfig {
             tracing::warn!(
                 "server.json: verifierCacheMaxEntries {requested} is outside {MIN_VERIFIER_CACHE_MAX_ENTRIES}..={MAX_VERIFIER_CACHE_MAX_ENTRIES} — using {clamped}"
             );
+        }
+        clamped
+    }
+
+    /// `httpResponseMaxBytes` clamped to the supported range, warning once when it had to be.
+    /// Router-assembly / record time only, like `effective_verifier_cache_max_entries`.
+    pub fn effective_http_response_max_bytes(&self) -> u64 {
+        let Some(requested) = self.http_response_max_bytes else {
+            return DEFAULT_HTTP_RESPONSE_MAX_BYTES;
+        };
+        let clamped = requested.clamp(MIN_HTTP_RESPONSE_MAX_BYTES, MAX_HTTP_RESPONSE_MAX_BYTES);
+        if clamped != requested {
+            tracing::warn!("server.json: httpResponseMaxBytes {requested} is outside {MIN_HTTP_RESPONSE_MAX_BYTES}..={MAX_HTTP_RESPONSE_MAX_BYTES} — using {clamped}");
         }
         clamped
     }

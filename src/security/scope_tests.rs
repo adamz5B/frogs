@@ -182,7 +182,7 @@ struct Harness {
     drivers: HashMap<String, Box<dyn SqlDriver>>,
     verifier: LoadedVerifier,
     cache: VerifierCache,
-    client: reqwest::Client,
+    client: crate::http::HttpClient,
 }
 
 impl Harness {
@@ -210,7 +210,7 @@ impl Harness {
             drivers,
             verifier,
             cache: VerifierCache::new(),
-            client: reqwest::Client::new(),
+            client: crate::http::HttpClient::for_tests(),
         }
     }
 

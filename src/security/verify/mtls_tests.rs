@@ -108,7 +108,7 @@ async fn run_verify(
         drivers,
         &root.join("sql"),
         &root.join("http"),
-        &reqwest::Client::new(),
+        &crate::http::HttpClient::for_tests(),
         headers,
         cert,
         cache,
@@ -356,7 +356,7 @@ async fn a_cache_hit_for_one_scheme_name_is_not_reused_by_another_scheme_with_th
     let drivers = drivers_of(driver);
     let root = project("SELECT 1");
     let cache = VerifierCache::new();
-    let client = reqwest::Client::new();
+    let client = crate::http::HttpClient::for_tests();
     for scheme in ["schemeA", "schemeB", "schemeA"] {
         verify(
             scheme,

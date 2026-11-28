@@ -59,6 +59,16 @@ pub enum HttpError {
     /// actually sent, the same "upstream didn't hold up its end" category
     /// as `ResponsePathNotFound`/`InvalidJson`, not a config typo.
     NotAnArray(String),
+    /// A 3xx answer; redirects are never followed (a followed redirect would
+    /// replay credential headers and a query-bearing Referer cross-origin).
+    Redirected {
+        status: u16,
+        target_origin: Option<String>,
+    },
+    ResponseTooLarge {
+        limit: u64,
+    },
+    BodyRead(String),
 }
 
 impl std::fmt::Display for HttpError {
@@ -71,6 +81,19 @@ impl std::fmt::Display for HttpError {
             HttpError::ResponsePathNotFound(path) => write!(f, "responsePath '{path}' not found in response"),
             HttpError::Auth(m) => write!(f, "{m}"),
             HttpError::NotAnArray(shape) => write!(f, "cardinality 'many' expects a JSON array response, got {shape}"),
+            HttpError::Redirected {
+                status,
+                target_origin: Some(origin),
+            } => write!(
+                f,
+                "upstream answered {status} redirecting to {origin}; redirects are not followed — update the request file's url"
+            ),
+            HttpError::Redirected { status, target_origin: None } => write!(
+                f,
+                "upstream answered {status} with a redirect frogs could not read; redirects are not followed — update the request file's url"
+            ),
+            HttpError::ResponseTooLarge { limit } => write!(f, "upstream response exceeded the {limit}-byte limit (config/server.json httpResponseMaxBytes)"),
+            HttpError::BodyRead(m) => write!(f, "could not read the upstream response body: {m}"),
         }
     }
 }
@@ -106,6 +129,125 @@ pub enum HttpAuth {
     Forward { header: String },
 }
 
+/// Wall-clock cap on the TCP/TLS connect phase, independent of the
+/// per-request `timeoutMs` (which bounds the whole call).
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+const BODY_PREALLOC_CAP: u64 = 64 * 1024;
+const REDIRECT_ORIGIN_MAX_CHARS: usize = 200;
+const REQUEST_ERROR_MAX_BYTES: usize = 512;
+
+#[derive(Clone, Copy, Debug)]
+pub struct HttpClientSettings {
+    pub max_response_bytes: u64,
+}
+
+impl Default for HttpClientSettings {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+/// The one HTTP client type `execute` accepts. Fields are private and there
+/// is deliberately no conversion from a bare `reqwest::Client`, so the only
+/// way to get one is `build_http_client`, which applies the no-redirect and
+/// connect-timeout policy.
+#[derive(Clone, Debug)]
+pub struct HttpClient {
+    inner: reqwest::Client,
+    max_response_bytes: u64,
+}
+
+pub fn build_http_client(settings: &HttpClientSettings) -> Result<HttpClient, String> {
+    let inner = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(HttpClient {
+        inner,
+        max_response_bytes: settings.max_response_bytes,
+    })
+}
+
+#[cfg(test)]
+impl HttpClient {
+    pub fn for_tests() -> Self {
+        build_http_client(&HttpClientSettings::default()).expect("test HTTP client must build")
+    }
+
+    pub fn for_tests_with_limit(bytes: u64) -> Self {
+        build_http_client(&HttpClientSettings { max_response_bytes: bytes }).expect("test HTTP client must build")
+    }
+}
+
+/// reqwest's `Display` and `Debug` both print the full request URL, query
+/// string included (which can carry a substituted credential), so every
+/// `reqwest::Error` must be rendered through here and nowhere else.
+fn describe_reqwest_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    if out.len() > REQUEST_ERROR_MAX_BYTES {
+        let mut cut = REQUEST_ERROR_MAX_BYTES;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
+}
+
+/// Scheme, host and port of the redirect target only: never userinfo, path,
+/// query, fragment, or the raw `Location` value, any of which can carry a
+/// secret.
+fn redirect_target_origin(response: &reqwest::Response) -> Option<String> {
+    let location = response.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
+    let url = response.url().join(location).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let mut origin = url.origin().ascii_serialization();
+    if origin.chars().count() > REDIRECT_ORIGIN_MAX_CHARS {
+        origin = origin.chars().take(REDIRECT_ORIGIN_MAX_CHARS).collect();
+    }
+    Some(origin)
+}
+
+async fn read_capped_body(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, HttpError> {
+    let declared = response.content_length();
+    if declared.is_some_and(|n| n > limit) {
+        return Err(HttpError::ResponseTooLarge { limit });
+    }
+    let capacity = declared.unwrap_or(0).min(limit).min(BODY_PREALLOC_CAP);
+    let mut body: Vec<u8> = Vec::with_capacity(capacity as usize);
+    while let Some(chunk) = response.chunk().await.map_err(|e| HttpError::BodyRead(describe_reqwest_error(e)))? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(HttpError::ResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Takes the `responsePath` subtree out of the parsed document by move, so
+/// the rest of the document is dropped instead of living alongside a clone.
+fn take_path(value: &mut Value, path: &str) -> Option<Value> {
+    let mut current = value;
+    for part in path.split('.') {
+        current = current.get_mut(part)?;
+    }
+    Some(current.take())
+}
+
 /// Executes one HTTP source: substitutes `{{param}}` templates into the
 /// URL and body, applies auth, sends the request, and unwraps `responsePath`
 /// if present. Returns the (already-unwrapped) JSON body on success.
@@ -115,8 +257,12 @@ pub enum HttpAuth {
 /// "{{name}}"` template should reconstitute `name`'s real JSON shape (see
 /// `whole_value_passthrough`) rather than substitute it as a string like
 /// every other template position does.
+///
+/// Invariant: the body of a non-success or redirect response is never read.
+/// Any future error-body excerpt must go through `read_capped_body` with a
+/// 4 KiB cap.
 pub async fn execute(
-    client: &reqwest::Client,
+    client: &HttpClient,
     request: &HttpRequestFile,
     params: &HashMap<String, SqlValue>,
     array_params: &HashSet<String>,
@@ -130,7 +276,7 @@ pub async fn execute(
     let url = substitute_string(&request.url, params);
     let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|e| HttpError::InvalidMethod(format!("{}: {e}", request.method)))?;
 
-    let mut builder = client.request(method, &url).timeout(Duration::from_millis(request.timeout_ms));
+    let mut builder = client.inner.request(method, &url).timeout(Duration::from_millis(request.timeout_ms));
 
     if let Some(body) = &request.body {
         let substituted = whole_value_passthrough(body, params, array_params).unwrap_or_else(|| substitute_value(body, params));
@@ -141,16 +287,24 @@ pub async fn execute(
         builder = apply_auth(builder, auth, caller_headers)?;
     }
 
-    let response = builder.send().await.map_err(|e| HttpError::Request(e.to_string()))?;
+    let response = builder.send().await.map_err(|e| HttpError::Request(describe_reqwest_error(e)))?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(HttpError::Redirected {
+            status: status.as_u16(),
+            target_origin: redirect_target_origin(&response),
+        });
+    }
     if !status.is_success() {
         return Err(HttpError::UpstreamStatus(status.as_u16()));
     }
 
-    let body: Value = response.json().await.map_err(|e| HttpError::InvalidJson(e.to_string()))?;
+    let bytes = read_capped_body(response, client.max_response_bytes).await?;
+    let mut body: Value = serde_json::from_slice(&bytes).map_err(|e| HttpError::InvalidJson(e.to_string()))?;
+    drop(bytes);
 
     match &request.response_path {
-        Some(path) => navigate(&body, path).cloned().ok_or_else(|| HttpError::ResponsePathNotFound(path.clone())),
+        Some(path) => take_path(&mut body, path).ok_or_else(|| HttpError::ResponsePathNotFound(path.clone())),
         None => Ok(body),
     }
 }
@@ -329,14 +483,6 @@ fn whole_value_passthrough(body: &Value, params: &HashMap<String, SqlValue>, arr
     })
 }
 
-fn navigate<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut current = value;
-    for part in path.split('.') {
-        current = current.get(part)?;
-    }
-    Some(current)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,9 +509,9 @@ mod tests {
     }
 
     #[test]
-    fn navigate_unwraps_a_nested_envelope() {
-        let body = serde_json::json!({ "data": { "amount": 100 } });
-        assert_eq!(navigate(&body, "data").unwrap(), &serde_json::json!({ "amount": 100 }));
+    fn take_path_unwraps_a_nested_envelope() {
+        let mut body = serde_json::json!({ "data": { "amount": 100 } });
+        assert_eq!(take_path(&mut body, "data").unwrap(), serde_json::json!({ "amount": 100 }));
     }
 
     /// A real end-to-end test against a real local HTTP server (spun up on
@@ -409,7 +555,7 @@ mod tests {
         let mut params = HashMap::new();
         params.insert("vin".to_string(), SqlValue::Text("1HGCM82633A004352".to_string()));
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let result = execute(&client, &request_file, &params, &HashSet::new(), &HeaderMap::new())
             .await
             .expect("request should succeed");
@@ -437,7 +583,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let err = execute(
             &client,
             &request_file(format!("http://{addr}/broken")),
@@ -460,7 +606,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let err = execute(
             &client,
             &request_file(format!("http://{addr}/text")),
@@ -486,7 +632,7 @@ mod tests {
         let mut request = request_file(format!("http://{addr}/price"));
         request.response_path = Some("data".to_string());
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let err = execute(&client, &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
             .await
             .expect_err("a responsePath absent from the body must be an error, not null");
@@ -503,7 +649,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let err = execute(
             &client,
             &request_file(format!("http://{addr}/anything")),
@@ -522,7 +668,7 @@ mod tests {
         let mut request = request_file("http://127.0.0.1:1/unreachable".to_string());
         request.method = "IN VALID".to_string();
 
-        let err = execute(&reqwest::Client::new(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
+        let err = execute(&HttpClient::for_tests(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
             .await
             .expect_err("a method containing a space isn't a valid HTTP token");
 
@@ -536,7 +682,7 @@ mod tests {
             token_env: "FROGS_TEST_DEFINITELY_UNSET_TOKEN_VAR".to_string(),
         });
 
-        let err = execute(&reqwest::Client::new(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
+        let err = execute(&HttpClient::for_tests(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
             .await
             .expect_err("a missing env var for bearer auth must fail, not send an empty token");
 
@@ -565,7 +711,7 @@ mod tests {
         let mut caller_headers = HeaderMap::new();
         caller_headers.insert("authorization", "Bearer caller-own-token".parse().unwrap());
 
-        let result = execute(&reqwest::Client::new(), &request, &HashMap::new(), &HashSet::new(), &caller_headers)
+        let result = execute(&HttpClient::for_tests(), &request, &HashMap::new(), &HashSet::new(), &caller_headers)
             .await
             .expect("forward auth should pass the caller's own header through to the upstream");
 
@@ -581,7 +727,7 @@ mod tests {
 
         // No `Authorization` header on this HeaderMap at all — the caller
         // simply didn't send one.
-        let err = execute(&reqwest::Client::new(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
+        let err = execute(&HttpClient::for_tests(), &request, &HashMap::new(), &HashSet::new(), &HeaderMap::new())
             .await
             .expect_err("forwarding a header the caller never sent must fail clearly, not send the request with no auth");
 
@@ -684,7 +830,7 @@ mod tests {
         params.insert("items".to_string(), SqlValue::Text(r#"[{"maker":"Honda"},{"maker":"Ford"}]"#.to_string()));
         let array_params = HashSet::from(["items".to_string()]);
 
-        let client = reqwest::Client::new();
+        let client = HttpClient::for_tests();
         let result = execute(&client, &request, &params, &array_params, &HeaderMap::new())
             .await
             .expect("request should succeed");
@@ -692,6 +838,9 @@ mod tests {
         assert_eq!(result, serde_json::json!([{ "maker": "Honda" }, { "maker": "Ford" }]));
     }
 }
+
+#[cfg(test)]
+mod client_tests;
 
 #[cfg(test)]
 mod dot_segment_tests {

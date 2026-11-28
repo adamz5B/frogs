@@ -1,7 +1,10 @@
+#[cfg(test)]
+mod body_tests;
 mod docs_summary;
 mod error;
 mod format;
 pub(crate) mod mock;
+mod request_body;
 mod request_validation;
 mod resolve;
 pub(crate) mod route_plan;
@@ -45,6 +48,8 @@ use serde_json::{Map, Value};
 /// parent the same way `resolve_nested_many`/`validate_nested_many` do.
 pub(crate) use docs_summary::endpoint_summaries;
 use mock::{InboundRequest, MockProvider, MockSelection, RouteKey, Served};
+pub(crate) use request_body::BODY_REFUSAL_DEFAULTS;
+use request_body::BodyRefusal;
 pub(crate) use resolve::{MockOutcome, nested_many_parent};
 use schema::{Cardinality, ErrorOverride};
 pub(crate) use schema::{EndpointFile, SourceDef};
@@ -59,7 +64,7 @@ pub(crate) struct RouteState {
     sql_root: PathBuf,
     http_root: PathBuf,
     drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>,
-    http_client: reqwest::Client,
+    http_client: crate::http::HttpClient,
     errors: Arc<ErrorRegistry>,
     security: Arc<SecurityConfig>,
     /// The service registry (`config/services.json`), name → base URL —
@@ -102,6 +107,40 @@ pub(crate) struct RouteState {
     /// is none). Only ever a seam today: every mode is served as one JSON
     /// response.
     response_mode: ResponseMode,
+}
+
+impl RouteState {
+    /// Answers a request-body refusal. Unlike `error_envelope`, a code missing from the registry
+    /// falls back to the built-in default and nothing is ever recorded as discovered.
+    fn refuse(&self, refusal: BodyRefusal) -> Response {
+        let debug_mode = self.endpoint.debug_mode.unwrap_or(self.debug_mode);
+        let code = refusal.code();
+        let definition = self.errors.get(code).cloned().unwrap_or_else(|| refusal.default_definition());
+        let (status, body) = envelope_from(
+            definition.http_status,
+            definition.expose_detail,
+            None,
+            &self.endpoint.error_overrides,
+            debug_mode,
+            code,
+            refusal.message(),
+        );
+        (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body)).into_response()
+    }
+}
+
+/// Whether to warn that a certificate-dependent route can still be driven cross-site: the body
+/// Content-Type check does not apply to an empty body, so a non-safe-method route that reads no
+/// `body.*` parameter is reachable with one.
+pub(crate) fn warn_cert_route_without_body(method: &str, cert_dependent: bool, reads_body: bool) -> bool {
+    cert_dependent && !reads_body && !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS")
+}
+
+fn endpoint_reads_body(endpoint: &EndpointFile) -> bool {
+    endpoint.sources.values().any(|source| {
+        let (SourceDef::Sql { parameters, .. } | SourceDef::Http { parameters, .. }) = source;
+        parameters.iter().any(|p| p.from == "body" || p.from.starts_with("body."))
+    })
 }
 
 /// Whether an endpoint file declares the top-level `"stream"` key, which is
@@ -297,7 +336,7 @@ pub(crate) struct BuiltRoutes {
     pub router: Router,
     pub accepted: Vec<AcceptedRoute>,
     /// The one client every route shares, handed to the MCP gate so its verifier uses it too.
-    pub http_client: reqwest::Client,
+    pub http_client: crate::http::HttpClient,
 }
 
 /// Registers one axum route per distinct path for the `endpoint.<method>.json`
@@ -346,6 +385,8 @@ pub(crate) fn build_routes(
     verifier_cache: Arc<VerifierCache>,
     // An in-process run records discovered codes in `discovered_errors` only and never writes `config/errors.discovered.json`.
     discovery_memory_only: bool,
+    // The one shared client for every route (connection pooling), built by the caller so its redirect/size policy is explicit.
+    http_client: crate::http::HttpClient,
 ) -> BuiltRoutes {
     let sql_root = project_root.join("datasources/sql");
     let http_root = project_root.join("datasources/http");
@@ -354,9 +395,6 @@ pub(crate) fn build_routes(
     } else {
         project_root.join("config/errors.discovered.json")
     };
-    // One shared client for every route — reuses connection pooling across
-    // requests instead of paying a fresh-connection cost per call.
-    let http_client = reqwest::Client::new();
     let component_schemas = Arc::new(openapi_document.map(|doc| doc.component_schemas.clone()).unwrap_or_default());
 
     for finding in method_file_findings(endpoint_tree, method_case) {
@@ -422,6 +460,18 @@ pub(crate) fn build_routes(
                 }
             }
             let response_mode = operation.map(|op| op.response_mode.clone()).unwrap_or_default();
+
+            let cert_dependent = endpoint
+                .security
+                .as_ref()
+                .and_then(|scheme| security.verifiers.get(scheme))
+                .is_some_and(|verifier| verifier.requires_client_cert());
+            if warn_cert_route_without_body(wire, cert_dependent, endpoint_reads_body(&endpoint)) {
+                tracing::warn!(
+                    "{wire} {url_path}: this route needs a client certificate but reads no body.* parameter, so it can still be driven cross-site with an empty body \
+                     (the body Content-Type check does not apply to empty bodies); a Sec-Fetch-Site/Origin check is a planned follow-up"
+                );
+            }
 
             // Each route gets its own `RouteState` baked in via `with_state` —
             // this is what lets one shared `handle_request` function serve
@@ -569,6 +619,7 @@ pub fn build_router(
         method_case,
         Arc::new(VerifierCache::new()),
         false,
+        crate::http::HttpClient::for_tests(),
     )
     .router
 }
@@ -955,14 +1006,11 @@ async fn handle_request(
     // on an empty body instead of treating "no body" as `Value::Null`.
     raw_body: axum::body::Bytes,
 ) -> Response {
-    // A missing or malformed body becomes `Value::Null` — request
-    // validation (below, when `state.operation` is `Some`) is what catches
-    // a genuinely malformed/missing body against the OpenAPI schema; this
-    // is just "don't crash parsing it."
-    let body: Value = if raw_body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&raw_body).unwrap_or(Value::Null)
+    // Refused before authentication, request validation and any source: an empty body is `Value::Null`;
+    // a non-empty one needs a JSON Content-Type and valid JSON (see `request_body`).
+    let body: Value = match request_body::parse_request_body(&headers, &raw_body) {
+        Ok(body) => body,
+        Err(refusal) => return state.refuse(refusal),
     };
     let transaction_id = transaction_id.map(|Extension(RequestId(id))| id).unwrap_or_default();
     let client_cert = client_cert.map(|Extension(identity)| identity);
@@ -1204,7 +1252,7 @@ pub(crate) struct AuthContext<'a> {
     pub drivers: &'a HashMap<String, Box<dyn SqlDriver>>,
     pub sql_root: &'a Path,
     pub http_root: &'a Path,
-    pub http_client: &'a reqwest::Client,
+    pub http_client: &'a crate::http::HttpClient,
     pub verifier_cache: &'a VerifierCache,
     pub timeout: NonZeroU64,
 }
@@ -1215,7 +1263,7 @@ pub(crate) struct OwnedAuthContext {
     pub drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>,
     pub sql_root: PathBuf,
     pub http_root: PathBuf,
-    pub http_client: reqwest::Client,
+    pub http_client: crate::http::HttpClient,
     pub verifier_cache: Arc<VerifierCache>,
     pub timeout: NonZeroU64,
 }
@@ -1343,7 +1391,7 @@ pub(crate) async fn resolve_request(
     drivers: &HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &Path,
     http_root: &Path,
-    http_client: &reqwest::Client,
+    http_client: &crate::http::HttpClient,
     errors: &ErrorRegistry,
     discovered_errors: &Mutex<DiscoveredErrors>,
     discovered_errors_path: &Path,
@@ -1509,7 +1557,7 @@ pub(crate) async fn record_sources(
     drivers: &HashMap<String, Box<dyn SqlDriver>>,
     sql_root: &Path,
     http_root: &Path,
-    http_client: &reqwest::Client,
+    http_client: &crate::http::HttpClient,
     path_params: &HashMap<String, String>,
     query_params: &HashMap<String, String>,
     body: &Value,
@@ -1605,14 +1653,28 @@ fn error_envelope(
         },
     };
 
-    let override_for_code = error_overrides.get(code);
-    let http_status = on_error.or_else(|| override_for_code.and_then(|o| o.http_status)).unwrap_or(tiered_http_status);
-    let expose_detail = override_for_code.and_then(|o| o.expose_detail).unwrap_or(tiered_expose_detail);
-    let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
     if debug_mode && errors.get(code).is_none() {
         record_discovered_error(discovered_errors, discovered_errors_path, code, fallback_definition, message);
     }
+
+    envelope_from(tiered_http_status, tiered_expose_detail, on_error, error_overrides, debug_mode, code, message)
+}
+
+/// The override/status/body half of `error_envelope`, shared with
+/// `RouteState::refuse`, which has no discovery side effects.
+fn envelope_from(
+    tiered_status: u16,
+    tiered_expose: bool,
+    on_error: Option<u16>,
+    overrides: &HashMap<String, ErrorOverride>,
+    debug_mode: bool,
+    code: &str,
+    message: &str,
+) -> (u16, Value) {
+    let override_for_code = overrides.get(code);
+    let http_status = on_error.or_else(|| override_for_code.and_then(|o| o.http_status)).unwrap_or(tiered_status);
+    let expose_detail = override_for_code.and_then(|o| o.expose_detail).unwrap_or(tiered_expose);
+    let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
     let mut body = serde_json::json!({
         "code": status.as_u16(),
@@ -2919,7 +2981,7 @@ mod tests {
             sql_root: root.join("sql"),
             http_root: root.join("http"),
             drivers: Arc::new(drivers),
-            http_client: reqwest::Client::new(),
+            http_client: crate::http::HttpClient::for_tests(),
             errors: Arc::new(ErrorRegistry::load(&root.join("errors")).unwrap()),
             security,
             services: Arc::new(HashMap::new()),
@@ -3754,7 +3816,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -3830,7 +3892,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -3872,7 +3934,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -3917,7 +3979,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -4039,7 +4101,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -4158,7 +4220,7 @@ mod tests {
             &drivers,
             &root,
             &root,
-            &reqwest::Client::new(),
+            &crate::http::HttpClient::for_tests(),
             &errors,
             &discovered_errors,
             &root.join("errors.discovered.json"),
@@ -4258,7 +4320,7 @@ mod tests {
                 drivers,
                 &root,
                 &root,
-                &reqwest::Client::new(),
+                &crate::http::HttpClient::for_tests(),
                 errors,
                 &discovered_errors,
                 &root.join("errors.discovered.json"),

@@ -94,7 +94,7 @@ struct Env {
     security: SecurityConfig,
     drivers: HashMap<String, Box<dyn SqlDriver>>,
     cache: VerifierCache,
-    client: reqwest::Client,
+    client: crate::http::HttpClient,
 }
 
 impl Env {
@@ -104,7 +104,7 @@ impl Env {
             security,
             drivers,
             cache: VerifierCache::new(),
-            client: reqwest::Client::new(),
+            client: crate::http::HttpClient::for_tests(),
         }
     }
 

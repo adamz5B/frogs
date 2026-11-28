@@ -702,7 +702,10 @@ fn build_batch_request(
     }
     let body = match &case.request.body {
         Some(body) => {
-            builder = builder.header("content-type", "application/json");
+            // The case's own Content-Type (e.g. a deliberate `text/plain`) is sent as given, never duplicated.
+            if !case.request.headers.keys().any(|name| name.eq_ignore_ascii_case("content-type")) {
+                builder = builder.header("content-type", "application/json");
+            }
             axum::body::Body::from(serde_json::to_vec(&session.substitute(body)).map_err(|e| e.to_string())?)
         }
         None => axum::body::Body::empty(),
@@ -756,7 +759,15 @@ pub async fn record(cwd: &Path, path: &str, method: &str) -> io::Result<()> {
 
     let sql_root = api_root.join("datasources/sql");
     let http_root = api_root.join("datasources/http");
-    let http_client = reqwest::Client::new();
+    let http_client = match crate::http::build_http_client(&crate::http::HttpClientSettings {
+        max_response_bytes: config.server.effective_http_response_max_bytes(),
+    }) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("error: could not build the HTTP client: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let (request_path, query_params) = split_path_and_query(path);
 
@@ -2838,3 +2849,6 @@ mod route_tests;
 
 #[cfg(test)]
 mod mcp_tests;
+
+#[cfg(test)]
+mod body_tests;
