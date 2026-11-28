@@ -419,18 +419,64 @@ templating every other value uses.
     "mode": "off",
     "manual": { "certPath": "config/cert.pem", "keyPath": "config/key.pem" }
   },
+  "host": "0.0.0.0",
+  "operationalAccess": "public",
   "port": 8080,
   "apiRoot": ""
 }
 ```
 
 Every field is optional in the file itself; a missing `server.json`
-altogether gets these exact defaults. `frogs generate` writes this file
-with defaults on first run, so in practice it always exists.
+altogether gets these exact defaults (so an absent `host` is `0.0.0.0` and an
+absent `operationalAccess` is `"public"`, unchanged behaviour for existing
+projects). `frogs generate` writes a *new* `server.json` with
+`"host": "127.0.0.1"` and `"operationalAccess": "localhost"` instead (existing
+files are never rewritten), so a freshly generated project listens on loopback
+only; set `host` to `0.0.0.0` to serve the network.
 
+- `host`: the listen address. An IP literal or `localhost` (ASCII
+  case-insensitive, means `127.0.0.1`, IPv4 only). No DNS: hostnames, empty
+  strings, zone ids (`fe80::1%eth0`), `ip:port` and `[::1]` are rejected.
+  `"::"` is IPv6 all-interfaces and `"::1"` IPv6 loopback; whether `::` also
+  accepts IPv4 is OS-dependent and not promised (use `0.0.0.0` for IPv4, `::`
+  for IPv6). An unparseable host refuses startup (exit 78 under a registered
+  service) before connect/bind/pidfile, in `frogs run`, `frogs register` and a
+  registered run. A valid IP that isn't on the machine fails at bind with an OS
+  error (exit 1), like a port conflict. Startup warns (log only) when binding
+  an unspecified address without TLS.
+- `operationalAccess` (`"public"` default | `"localhost"`; any other value is a
+  parse error): `"localhost"` gates `/readyz` and `/metrics` (when their
+  features are on) to loopback TCP peers, judged on the real peer address
+  (missing connection info means 403). `/healthz` is never gated; `docsUi`
+  keeps its own `docsUi.mode`; the MCP and OAuth-metadata routes are
+  unaffected. IPv4-mapped IPv6 (`::ffff:127.0.0.1`) counts as loopback. The
+  startup route list marks gated routes " (localhost only)". Limits: behind a
+  reverse proxy, or a same-host proxy/sidecar, the peer is the proxy, so
+  `localhost` admits whatever it forwards (block those paths at the proxy);
+  container port-forwarding (Docker's userland proxy, `docker run -p`,
+  `kubectl port-forward`) can make remote traffic look loopback/bridge, and a
+  host-side scraper may get 403; remote load balancers and Prometheus scrapers
+  get 403 (use `/healthz`, or `public` plus network controls). Startup warns
+  when bound to an unspecified address with `public` and `/readyz` or
+  `/metrics` enabled. Under `frogs test`/MCP `test_run` there is no peer
+  address, so a `*.test.json` case on `/readyz` or `/metrics` gets 403 when
+  `localhost` is set.
+- **Both roles in one process:** `server.json`'s `host` decides (like
+  `port`/`tls`). Startup is refused if `webserve.json` sets `host` and
+  `server.json` doesn't; if `webserve.json`'s host doesn't parse; or if both
+  parse, differ, and `server.json`'s host isn't loopback. If they differ and
+  `server.json`'s host is loopback it's only a log note. `frogs validate`
+  reports the refusals as errors (the loopback-differs case as info).
 - `features.metrics`/`readyzCheck`: expose `/metrics` (Prometheus text
   format) and `/readyz` (pings every configured SQL connection). `/healthz`
-  is always on regardless of any feature flag.
+  is always on regardless of any feature flag. `/readyz` answers exactly
+  `ready` (200) or `not ready` (503); connection names and driver errors are
+  only logged, never in the body. Pings run concurrently, each capped at
+  `min(sourceCallTimeoutMs, 5s)`; the result (failures included) is cached for
+  1s and shared single-flight, so request rate doesn't translate into database
+  load. A request waits at most about twice the ping timeout and gets 503 if it
+  can't obtain the check in time. (Oracle's `SELECT 1` readiness probe is a
+  known pre-existing problem: `/readyz` reports not-ready there.)
 - `features.requestCorrelation` (default `true`): adds `X-Request-Id`
   (reused if the caller sent one) to every response and tags that request's
   log lines with it via a tracing span. `false` genuinely disables it —
@@ -446,7 +492,9 @@ with defaults on first run, so in practice it always exists.
   request body's media type (JSON required) and JSON syntax are checked
   before authentication.
 - `features.rateLimiting` + `rateLimit`: a single **global** (whole-process,
-  not per-client) token bucket. `burst` = starting/max tokens, `requestsPerSecond`
+  not per-client) token bucket that protects the backend, not against one
+  client crowding out others (no per-client limiting, no `X-Forwarded-For`
+  handling). `burst` = starting/max tokens, `requestsPerSecond`
   = refill rate. Exceeded → `429` with a `Retry-After` header. An individual
   endpoint file can declare its own top-level `"rateLimit": {...}` too — an
   **additional** bucket layered on that one route, on top of (never instead
@@ -514,17 +562,22 @@ At the project root (not under `api/`):
 ```json
 {
   "startPage": "index.html",
+  "host": "0.0.0.0",
   "port": 8080,
   "notFoundPage": "404.html",
   "tls": { "mode": "off" }
 }
 ```
+`host` has the same rules as in `server.json` (missing = `0.0.0.0`); `frogs
+generate` writes `"host": "127.0.0.1"` into a new `webserve.json` only for
+web-only projects (no `openapi.yaml`).
 Same `tls` shape as `server.json`, but `certPath`/`keyPath` here resolve
 relative to the **project root** (there's no `api/` folder in a pure
 static-content project) — whereas `server.json`'s own `tls.manual` paths
 resolve relative to `api/`. When a project serves **both** roles,
 `server.json`'s `port`/`tls` win — `webserve.json`'s own values are ignored
-(a startup log line says so). Safe path resolution is automatic (percent-decoded,
+(a startup log line says so); `host` follows the stricter both-role rules
+listed under `server.json`'s `host`. Safe path resolution is automatic (percent-decoded,
 `..` rejected, symlink-escape guarded) — nothing to configure for it.
 
 ## Gotchas an agent should know about

@@ -30,6 +30,11 @@ pub struct WebServeConfig {
     pub start_page: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// The interface to listen on, same meaning as `config/server.json`'s `host`. Only used by a
+    /// standalone web-only `frogs run`; with both roles `config/server.json` decides. Never read
+    /// directly: go through `listen_ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// A file, relative to the project root, to serve instead of a plain
     /// built-in 404 when a request doesn't resolve to a real file. `None`
     /// (the field omitted) falls back to that generic 404 — see
@@ -51,6 +56,16 @@ pub struct WebServeConfig {
     /// just its own segments: its children must still pass every other rule.
     #[serde(rename = "allowDotPaths", default, skip_serializing_if = "Vec::is_empty")]
     pub allow_dot_paths: Vec<String>,
+}
+
+impl WebServeConfig {
+    /// The address to bind: `host` parsed, or `0.0.0.0` when it is missing.
+    pub fn listen_ip(&self) -> Result<std::net::IpAddr, String> {
+        match &self.host {
+            Some(host) => crate::config::parse_listen_host(host, "webserve.json: \"host\""),
+            None => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -111,6 +126,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -124,6 +140,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8081,
+            host: None,
             not_found_page: Some("404.html".to_string()),
             tls: TlsConfig::default(),
         };

@@ -559,7 +559,7 @@ fn scaffold_config_with(boundary: &ProjectBoundary, api_root: &Path, out: &mut L
         boundary,
         out,
         &api_root.join("config/server.json"),
-        &serde_json::to_string_pretty(&ServerConfig::default()).expect("always serializes"),
+        &serde_json::to_string_pretty(&ServerConfig::scaffold_default()).expect("always serializes"),
         "config/server.json",
     )?;
     write_if_absent(
@@ -705,6 +705,8 @@ fn generate_web_with(root: &Path, web_files: &[PathBuf], out: &mut Lines) -> Res
         allow_dot_paths: Vec::new(),
         start_page,
         port: 8080,
+        // With an API role alongside, `config/server.json` decides the listener and a `host` here would only trip the both-role check.
+        host: (!root.join(crate::project::MANIFEST_FILE).is_file()).then(|| "127.0.0.1".to_string()),
         not_found_page,
         tls: Default::default(),
     };
@@ -2830,6 +2832,9 @@ mod mcp_tests;
 
 #[cfg(test)]
 mod report_tests;
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod hardening_tests {

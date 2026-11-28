@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
-use crate::config::{Config, ServerConfig, TlsConfig, TlsMode};
+use crate::config::{Config, OperationalAccess, ServerConfig, TlsConfig, TlsMode};
 use crate::endpoint::mock::MockProvider;
 use crate::endpoint::route_plan::{RootExtras, RouteContext, RoutePlan};
 use crate::openapi::endpoint_tree::{EndpointTree, LinkContext};
@@ -185,22 +185,118 @@ pub(crate) fn check_already_running_with(root: &Path, name_ok: &dyn Fn(&str) -> 
     }
 }
 
+/// Where the listener binds, plus anything worth telling the operator about how that was decided.
+#[derive(Debug)]
+pub(crate) struct ListenDecision {
+    pub ip: IpAddr,
+    pub notes: Vec<String>,
+}
+
+/// Decides the bind address from whichever configs the project's roles load. A missing `host` is
+/// `0.0.0.0`. With both roles `config/server.json` decides, and a `webserve.json` `host` that
+/// could silently widen or contradict it is refused instead of ignored (fail closed).
+pub(crate) fn listen_decision(server: Option<&ServerConfig>, web: Option<&WebServeConfig>) -> Result<ListenDecision, String> {
+    let (server, web) = match (server, web) {
+        (Some(server), Some(web)) => (server, web),
+        (Some(server), None) => {
+            return Ok(ListenDecision {
+                ip: server.listen_ip()?,
+                notes: Vec::new(),
+            });
+        }
+        (None, Some(web)) => {
+            return Ok(ListenDecision {
+                ip: web.listen_ip()?,
+                notes: Vec::new(),
+            });
+        }
+        (None, None) => {
+            return Ok(ListenDecision {
+                ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                notes: Vec::new(),
+            });
+        }
+    };
+    let server_ip = server.listen_ip()?;
+    let Some(web_host) = &web.host else {
+        return Ok(ListenDecision {
+            ip: server_ip,
+            notes: Vec::new(),
+        });
+    };
+    let Some(server_host) = &server.host else {
+        return Err(
+            "webserve.json sets host but config/server.json does not; with both roles the listener is configured by config/server.json — set `host` there".to_string(),
+        );
+    };
+    let web_ip = web
+        .listen_ip()
+        .map_err(|e| format!("{e} — fix or remove webserve.json's host; config/server.json's host is authoritative"))?;
+    let mut notes = Vec::new();
+    if web_ip != server_ip {
+        if !server_ip.is_loopback() {
+            return Err(format!(
+                "webserve.json's host (\"{web_host}\") differs from config/server.json's host (\"{server_host}\"); with both roles config/server.json's is used — set the host there and remove it from webserve.json"
+            ));
+        }
+        notes.push(format!(
+            "note: webserve.json's own host (\"{web_host}\") is ignored while serving both roles — config/server.json's host (\"{server_host}\") is authoritative"
+        ));
+    }
+    Ok(ListenDecision { ip: server_ip, notes })
+}
+
+/// `listen_decision` as a startup step: a refusal is printed and logged and becomes an `InvalidInput` error
+/// (a configuration refusal, so a registered service exits 78); notes are printed and logged.
+pub(crate) fn resolve_listen(server: Option<&ServerConfig>, web: Option<&WebServeConfig>) -> io::Result<ListenDecision> {
+    match listen_decision(server, web) {
+        Ok(decision) => {
+            for note in &decision.notes {
+                println!("{note}");
+                tracing::info!("{note}");
+            }
+            Ok(decision)
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            tracing::error!("{message}");
+            Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+        }
+    }
+}
+
+fn warn_about_public_operational_routes(server: &ServerConfig, ip: IpAddr) {
+    if !ip.is_unspecified() || server.operational_access() != OperationalAccess::Public {
+        return;
+    }
+    let routes = match (server.features.readyz_check, server.features.metrics) {
+        (true, true) => "/readyz and /metrics are",
+        (true, false) => "/readyz is",
+        (false, true) => "/metrics is",
+        (false, false) => return,
+    };
+    tracing::warn!(
+        "{routes} unauthenticated and reachable from every network interface — set \"operationalAccess\": \"localhost\" in config/server.json (or block them at your proxy)"
+    );
+}
+
 async fn run_api(root: &Path, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> io::Result<()> {
     println!("project root: {}", root.display());
-    let (router, server_config, _) = build_api_router_with_protected(root, false).await?;
+    let (router, server_config, _, listen) = build_api_router_with_protected(root, false).await?;
 
     println!(
         "serving GET/POST/PUT/PATCH/DELETE/QUERY endpoints discovered under datasources/endpoints/ (see log output \
          above) plus {}",
         operational_routes_display(&server_config).join(", ")
     );
-    tracing::info!(roles = "api", port = server_config.port, tls_mode = ?server_config.tls.mode, "frogs run starting");
+    tracing::info!(roles = "api", host = %listen.ip, port = server_config.port, tls_mode = ?server_config.tls.mode, "frogs run starting");
+    warn_about_public_operational_routes(&server_config, listen.ip);
 
     let api_dir = crate::project::api_base(root);
     serve(
         root,
         router,
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        listen.ip,
         server_config.port,
         &server_config.tls,
         &api_dir,
@@ -227,11 +323,16 @@ pub(crate) fn web_allow_dot_paths(root: &Path, web_role: bool) -> Vec<String> {
 fn operational_routes_display(server_config: &ServerConfig) -> Vec<String> {
     let api_root_display = crate::server::normalize_api_root(&server_config.api_root).unwrap_or_default();
     let mut routes = vec![format!("{api_root_display}/healthz")];
+    let local_only = if server_config.operational_access() == OperationalAccess::Localhost {
+        " (localhost only)"
+    } else {
+        ""
+    };
     if server_config.features.readyz_check {
-        routes.push(format!("{api_root_display}/readyz"));
+        routes.push(format!("{api_root_display}/readyz{local_only}"));
     }
     if server_config.features.metrics {
-        routes.push(format!("{api_root_display}/metrics"));
+        routes.push(format!("{api_root_display}/metrics{local_only}"));
     }
     if server_config.docs_ui.mode != crate::config::DocsUiMode::Off {
         routes.push(format!("{api_root_display}/{}", crate::server::normalize_docs_ui_path(&server_config.docs_ui.path)));
@@ -249,6 +350,7 @@ fn operational_routes_display(server_config: &ServerConfig) -> Vec<String> {
 async fn run_web(root: &Path, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> io::Result<()> {
     println!("project root: {}", root.display());
     let (router, config) = build_web_router(root, false, ProtectedPaths::default())?;
+    let listen = resolve_listen(None, Some(&config))?;
 
     println!(
         "serving static content — startPage: {}, port: {}{}",
@@ -256,17 +358,17 @@ async fn run_web(root: &Path, shutdown: impl std::future::Future<Output = ()> + 
         config.port,
         config.not_found_page.as_ref().map(|p| format!(", notFoundPage: {p}")).unwrap_or_default()
     );
-    tracing::info!(roles = "web", port = config.port, tls_mode = ?config.tls.mode, "frogs run starting");
+    tracing::info!(roles = "web", host = %listen.ip, port = config.port, tls_mode = ?config.tls.mode, "frogs run starting");
 
     // No `api/` subfolder in a web-only project — `certPath`/`keyPath`
     // resolve relative to the project root itself, right alongside
     // `webserve.json`.
-    serve(root, router, IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port, &config.tls, root, true, shutdown).await
+    serve(root, router, listen.ip, config.port, &config.tls, root, true, shutdown).await
 }
 
 async fn run_both(root: &Path, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> io::Result<()> {
     println!("project root: {}", root.display());
-    let (api_router, server_config, protected) = build_api_router_with_protected(root, true).await?;
+    let (api_router, server_config, protected, listen) = build_api_router_with_protected(root, true).await?;
     let (web_router, web_config) = build_web_router(root, true, protected)?;
 
     let api_root_display = crate::server::normalize_api_root(&server_config.api_root).unwrap_or_else(|| "unprefixed".to_string());
@@ -275,7 +377,8 @@ async fn run_both(root: &Path, shutdown: impl std::future::Future<Output = ()> +
         web_config.start_page
     );
     println!("API operational routes: {}", operational_routes_display(&server_config).join(", "));
-    tracing::info!(roles = "api+web", port = server_config.port, tls_mode = ?server_config.tls.mode, "frogs run starting");
+    tracing::info!(roles = "api+web", host = %listen.ip, port = server_config.port, tls_mode = ?server_config.tls.mode, "frogs run starting");
+    warn_about_public_operational_routes(&server_config, listen.ip);
     if web_config.port != server_config.port {
         // Only one process, only one listener — `config/server.json`'s port
         // is authoritative whenever both roles run together (see Point 1's
@@ -312,7 +415,7 @@ async fn run_both(root: &Path, shutdown: impl std::future::Future<Output = ()> +
     serve(
         root,
         router,
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        listen.ip,
         server_config.port,
         &server_config.tls,
         &api_dir,
@@ -328,16 +431,19 @@ async fn run_both(root: &Path, shutdown: impl std::future::Future<Output = ()> +
 /// duplicating SQL connection handling or router composition.
 #[cfg(test)]
 async fn build_api_router(root: &Path, web_role: bool) -> io::Result<(Router, ServerConfig)> {
-    let (router, server_config, _) = build_api_router_with_protected(root, web_role).await?;
+    let (router, server_config, _, _) = build_api_router_with_protected(root, web_role).await?;
     Ok((router, server_config))
 }
 
 /// `build_api_router`'s real body, also returning the local files this
 /// side owns (TLS material, SQLite databases) so a static router serving
 /// the same project root can refuse to expose them.
-async fn build_api_router_with_protected(root: &Path, web_role: bool) -> io::Result<(Router, ServerConfig, ProtectedPaths)> {
+async fn build_api_router_with_protected(root: &Path, web_role: bool) -> io::Result<(Router, ServerConfig, ProtectedPaths, ListenDecision)> {
     let api_dir = crate::project::api_base(root);
     let config = Config::load_or_exit(&api_dir);
+    // A webserve.json that fails to load is reported by `build_web_router`; here it just doesn't take part in the decision.
+    let early_web = if web_role { crate::webserve::load(&root.join("webserve.json")).ok() } else { None };
+    let listen = resolve_listen(Some(&config.server), early_web.as_ref())?;
     println!(
         "loaded config — debugMode={}, {} connection(s), {} error code(s), strictOpenApi={}, caseSensitiveMethods={}, endpointSymlinks={}",
         config.server.debug_mode,
@@ -401,7 +507,7 @@ async fn build_api_router_with_protected(root: &Path, web_role: bool) -> io::Res
     protected.add_sqlite(&config.connections, root);
 
     let (router, server_config) = assemble_api_router(root, config, Arc::new(drivers), None, openapi_document, endpoint_tree).await?;
-    Ok((router, server_config, protected))
+    Ok((router, server_config, protected, listen))
 }
 
 #[cfg(test)]
@@ -781,6 +887,8 @@ pub(crate) fn precheck_security_for_service(root: &Path) -> io::Result<()> {
     if has_api {
         let api_dir = crate::project::api_base(root);
         let config = Config::load(&api_dir).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let early_web = if has_web { crate::webserve::load(&root.join("webserve.json")).ok() } else { None };
+        resolve_listen(Some(&config.server), early_web.as_ref())?;
         let tree = startup_endpoint_tree(root, &config.server)?;
         let extras = RootExtras {
             web: has_web,
@@ -806,6 +914,9 @@ pub(crate) fn precheck_security_for_service(root: &Path) -> io::Result<()> {
     }
     if has_web {
         let config = crate::webserve::load(&root.join("webserve.json")).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if !has_api {
+            resolve_listen(None, Some(&config))?;
+        }
         check_web_pages(root, &config, has_api, &mut protected)?;
     }
     Ok(())
@@ -928,6 +1039,8 @@ pub(crate) async fn assemble_api_router_with(
         config.server.effective_verifier_cache_max_entries() as usize
     ));
     let source_call_timeout = config.server.effective_source_call_timeout_ms();
+    let readyz_ping_timeout = std::time::Duration::from_millis(source_call_timeout.get().min(crate::server::READYZ_MAX_PING_TIMEOUT_MS));
+    let localhost_only = config.server.operational_access() == OperationalAccess::Localhost;
     let gate_drivers = drivers.clone();
     let gate_security = security.clone();
     let gate_cache = verifier_cache.clone();
@@ -975,10 +1088,10 @@ pub(crate) async fn assemble_api_router_with(
     // own doc comments for why this shape, rather than baking both into
     // `server::router()` unconditionally.
     if config.server.features.readyz_check {
-        router = router.merge(crate::server::readyz_router(drivers));
+        router = router.merge(crate::server::readyz_router(drivers, readyz_ping_timeout, localhost_only));
     }
     if let Some(metrics) = &metrics {
-        router = router.merge(crate::server::metrics_router(metrics.clone()));
+        router = router.merge(crate::server::metrics_router(metrics.clone(), localhost_only));
     }
     if config.server.docs_ui.mode != crate::config::DocsUiMode::Off {
         let endpoint_summaries = crate::endpoint::endpoint_summaries(&endpoint_tree, method_case);
@@ -1147,8 +1260,8 @@ fn check_web_pages(root: &Path, config: &WebServeConfig, has_api: bool, protecte
 /// makes sure `.frogs/run.json` doesn't linger after the former case
 /// specifically, since `frogs stop` already removes it itself after
 /// terminating the process externally. `bind` is the interface to listen
-/// on — every `frogs run` caller passes the unspecified address (all
-/// interfaces); `frogs test` defaults to loopback.
+/// on — `frogs run` passes the `host` its config decided (`listen_decision`;
+/// every IPv4 interface when none is set); `frogs test` takes `--bind`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     root: &Path,
@@ -1191,9 +1304,12 @@ async fn serve_http(
     )?;
 
     println!("listening on http://{addr} (Ctrl+C to stop, or `frogs stop` from another terminal)");
+    if bind.is_unspecified() {
+        tracing::warn!("listening on every network interface without TLS — set \"host\": \"127.0.0.1\" to restrict to this machine, or enable tls");
+    }
 
     // `with_connect_info` (not the plain `into_make_service`) so
-    // `docs_ui_localhost_gate` can see the real TCP peer when `docsUi.mode`
+    // `localhost_gate` can see the real TCP peer when `docsUi.mode`
     // is `localhost` — harmless overhead for every other route, which
     // simply never looks at `ConnectInfo`.
     let result = tokio::select! {
@@ -1638,7 +1754,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("api/config/secret.txt"), "SECRET-API").unwrap();
 
-        let (api_router, _server_config, protected) = build_api_router_with_protected(&root, true).await.expect("scratch API project should build");
+        let (api_router, _server_config, protected, _) = build_api_router_with_protected(&root, true).await.expect("scratch API project should build");
         let (web_router, _) = build_web_router(&root, true, protected).expect("scratch web project should build");
         let router = api_router.merge(web_router);
         let addr = crate::server::spawn_served(router, false).await;
@@ -1900,7 +2016,7 @@ mod tests {
     }
 
     /// End-to-end through the real `serve_http` wiring, connect-info
-    /// included — `server::docs_ui_localhost_gate`'s own tests already cover
+    /// included — `server::localhost_gate`'s own tests already cover
     /// the gate logic in isolation; this proves `frogs run` actually gets a
     /// real peer address to it, not just that the gate function works when
     /// handed one directly.
@@ -2997,6 +3113,9 @@ mod symlink_tests;
 
 #[cfg(test)]
 mod route_tests;
+
+#[cfg(test)]
+mod listen_tests;
 
 #[cfg(test)]
 mod http_hardening_tests;

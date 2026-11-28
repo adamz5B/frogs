@@ -255,23 +255,95 @@ pub fn mount_under(router: Router, api_root: &str) -> Router {
     }
 }
 
-/// `/readyz` — real readiness, not just "the process is up" like `/healthz`:
-/// pings every configured SQL connection and reports unready if any can't
-/// be reached. A separate, independently-stated router merged in by the
-/// caller (`commands::run`) only when `features.readyzCheck` is on, rather
-/// than baked into `router()` unconditionally — so turning the feature off
-/// means the route isn't registered at all, not just hidden.
-pub fn readyz_router(drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>) -> Router {
-    Router::new().route(READYZ_PATH, get(readyz)).with_state(drivers)
+/// How long one round of readiness pings is reused. Caps database load from
+/// `/readyz` at one round per second however many requests arrive.
+const READYZ_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// Upper bound on one readiness ping, whatever `sourceCallTimeoutMs` allows: a probe
+/// should answer in seconds, not in the minutes a slow query may be given.
+pub(crate) const READYZ_MAX_PING_TIMEOUT_MS: u64 = 5000;
+
+pub(crate) struct ReadyzState {
+    drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>,
+    ping_timeout: Duration,
+    ttl: Duration,
+    last: tokio::sync::Mutex<Option<(Instant, bool)>>,
 }
 
-async fn readyz(State(drivers): State<Arc<HashMap<String, Box<dyn SqlDriver>>>>) -> Response {
-    for (name, driver) in drivers.iter() {
-        if let Err(e) = driver.query("SELECT 1", &HashMap::new()).await {
-            return (StatusCode::SERVICE_UNAVAILABLE, format!("connection '{name}' is not reachable: {e}")).into_response();
+impl ReadyzState {
+    /// `ttl` is a parameter (rather than the constant) so a test can use a short or long one.
+    pub(crate) fn new(drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>, ping_timeout: Duration, ttl: Duration) -> Self {
+        ReadyzState {
+            drivers,
+            ping_timeout,
+            ttl,
+            last: tokio::sync::Mutex::new(None),
         }
     }
-    (StatusCode::OK, "ready").into_response()
+
+    /// Single-flight: the lock is held across the ping round so concurrent probes share one
+    /// round. A probe that cannot get the lock within `ping_timeout` answers not-ready without
+    /// storing anything, so a request waits at most about twice the ping timeout.
+    pub(crate) async fn check(&self) -> bool {
+        let Ok(mut last) = tokio::time::timeout(self.ping_timeout, self.last.lock()).await else {
+            return false;
+        };
+        if let Some((at, ready)) = *last
+            && at.elapsed() < self.ttl
+        {
+            return ready;
+        }
+        let pings = self.drivers.iter().map(|(name, driver)| async move {
+            match tokio::time::timeout(self.ping_timeout, driver.query("SELECT 1", &HashMap::new())).await {
+                Ok(Ok(_)) => true,
+                Ok(Err(e)) => {
+                    tracing::warn!(connection = %name, error = %e, "readyz: connection is not reachable");
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!(connection = %name, timeout_ms = self.ping_timeout.as_millis() as u64, "readyz: connection ping timed out");
+                    false
+                }
+            }
+        });
+        let ready = futures_util::future::join_all(pings).await.into_iter().all(|ok| ok);
+        *last = Some((Instant::now(), ready));
+        ready
+    }
+}
+
+/// `/readyz` — real readiness, not just "the process is up" like `/healthz`:
+/// pings every configured SQL connection (concurrently, each bounded by
+/// `ping_timeout`, the whole round cached for `READYZ_CACHE_TTL`) and reports
+/// unready if any can't be reached. The body is only ever `ready` or `not ready`;
+/// which connection failed and why goes to the log. A separate, independently-stated
+/// router merged in by the caller (`commands::run`) only when `features.readyzCheck`
+/// is on, rather than baked into `router()` unconditionally — so turning the feature
+/// off means the route isn't registered at all, not just hidden. `localhost_only`
+/// layers `localhost_gate` (`operationalAccess: "localhost"`) onto this router before
+/// it is merged, so the global limiter and metrics still see gated requests.
+pub fn readyz_router(drivers: Arc<HashMap<String, Box<dyn SqlDriver>>>, ping_timeout: Duration, localhost_only: bool) -> Router {
+    readyz_router_with_state(Arc::new(ReadyzState::new(drivers, ping_timeout, READYZ_CACHE_TTL)), localhost_only)
+}
+
+pub(crate) fn readyz_router_with_state(state: Arc<ReadyzState>, localhost_only: bool) -> Router {
+    gate_if(Router::new().route(READYZ_PATH, get(readyz)).with_state(state), localhost_only)
+}
+
+fn gate_if(router: Router, localhost_only: bool) -> Router {
+    if localhost_only {
+        router.layer(middleware::from_fn_with_state("operationalAccess", localhost_gate))
+    } else {
+        router
+    }
+}
+
+async fn readyz(State(state): State<Arc<ReadyzState>>) -> Response {
+    if state.check().await {
+        (StatusCode::OK, "ready").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
+    }
 }
 
 /// `/metrics` — Prometheus text exposition format, hand-rolled rather than
@@ -280,8 +352,8 @@ async fn readyz(State(drivers): State<Arc<HashMap<String, Box<dyn SqlDriver>>>>)
 /// feature is on" shape as `readyz_router`. The `Metrics` instance here must
 /// be the *same* `Arc` passed to `apply_metrics`, so what this endpoint
 /// reports is actually what the middleware recorded, not an empty copy.
-pub fn metrics_router(metrics: Arc<Metrics>) -> Router {
-    Router::new().route(METRICS_PATH, get(metrics_handler)).with_state(metrics)
+pub fn metrics_router(metrics: Arc<Metrics>, localhost_only: bool) -> Router {
+    gate_if(Router::new().route(METRICS_PATH, get(metrics_handler)).with_state(metrics), localhost_only)
 }
 
 async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> Response {
@@ -322,7 +394,7 @@ pub(crate) fn normalize_docs_ui_path(raw: &str) -> String {
 /// when the feature is on" shape as `readyz_router`/`metrics_router`; the
 /// caller checks `mode != DocsUiMode::Off` before merging this in at all,
 /// so `Off` never reaches this function. `Localhost` wraps every route in
-/// `docs_ui_localhost_gate`; `Public` serves them ungated; `Off` is the
+/// `localhost_gate`; `Public` serves them ungated; `Off` is the
 /// caller's problem, not this function's.
 pub fn docs_ui_router(
     mode: crate::config::DocsUiMode,
@@ -344,7 +416,7 @@ pub fn docs_ui_router(
         .route(&endpoints_path, get(docs_ui_endpoints_handler))
         .with_state(state);
     match mode {
-        crate::config::DocsUiMode::Localhost => router.layer(middleware::from_fn(docs_ui_localhost_gate)),
+        crate::config::DocsUiMode::Localhost => router.layer(middleware::from_fn_with_state("docsUi.mode", localhost_gate)),
         crate::config::DocsUiMode::Public | crate::config::DocsUiMode::Off => router,
     }
 }
@@ -463,8 +535,9 @@ fn docs_ui_operation_json(
     out
 }
 
-/// Restricts `/docs` to the real TCP peer being loopback, for
-/// `DocsUiMode::Localhost`. Needs `ConnectInfo<SocketAddr>` in request
+/// Restricts a route to the real TCP peer being loopback: `docsUi.mode:
+/// "localhost"` for `/docs`, `operationalAccess: "localhost"` for `/readyz` and
+/// `/metrics` (`setting` names which, for the 403 body). Needs `ConnectInfo<SocketAddr>` in request
 /// extensions, which only exists when the listener was bound via
 /// `into_make_service_with_connect_info` (see `commands::run`'s
 /// `serve_http`/`serve_https`) — when it's missing entirely (a test router
@@ -474,19 +547,31 @@ fn docs_ui_operation_json(
 /// own doc comment already accepts for per-client throttling: this looks at
 /// the raw connecting socket, not `X-Forwarded-For` — behind a reverse
 /// proxy, every request's peer is the proxy itself, so `localhost` mode
-/// would only actually admit the proxy, not the real remote client. There's
-/// no proxy-aware version of this today.
-async fn docs_ui_localhost_gate(req: Request, next: Next) -> Response {
+/// would only actually admit the proxy, not the real remote client; the same
+/// goes for a same-host sidecar or container port-forwarding, which can make
+/// remote traffic arrive from a loopback or bridge peer. There's no
+/// proxy-aware version of this today.
+async fn localhost_gate(State(setting): State<&'static str>, req: Request, next: Next) -> Response {
     let is_loopback = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .is_some_and(|axum::extract::ConnectInfo(addr)| addr.ip().is_loopback());
+        .is_some_and(|axum::extract::ConnectInfo(addr)| is_loopback_peer(*addr));
 
     if is_loopback {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "the docs UI is restricted to localhost (config/server.json's docsUi.mode)").into_response()
+        (
+            StatusCode::FORBIDDEN,
+            format!("this route is restricted to localhost (config/server.json's {setting})"),
+        )
+            .into_response()
     }
+}
+
+/// An IPv4-mapped IPv6 peer (`::ffff:127.0.0.1`, how a dual-stack listener reports an IPv4 client) counts as the
+/// address it wraps; nothing else is canonicalised.
+fn is_loopback_peer(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
 }
 
 /// Fixed histogram bucket upper bounds, in seconds — Prometheus' own
@@ -913,7 +998,7 @@ mod tests {
     /// Same as `spawn`, but wired the way `commands::run::serve_http` really
     /// wires it — with `ConnectInfo<SocketAddr>` available to extractors —
     /// since a plain `spawn`'d router never populates it at all, which would
-    /// make `docs_ui_localhost_gate` fail closed for every request
+    /// make `localhost_gate` fail closed for every request
     /// regardless of the real (loopback) peer.
     async fn spawn_with_connect_info(router: Router) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -953,7 +1038,7 @@ mod tests {
     #[tokio::test]
     async fn readyz_is_ready_with_no_configured_connections_at_all() {
         let drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
-        let addr = spawn(readyz_router(Arc::new(drivers))).await;
+        let addr = spawn(readyz_router(Arc::new(drivers), Duration::from_secs(5), false)).await;
         let response = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(response.status(), 200);
     }
@@ -962,7 +1047,7 @@ mod tests {
     async fn readyz_is_ready_when_every_connection_succeeds() {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("db".to_string(), Box::new(FakeDriver { fail: false }));
-        let addr = spawn(readyz_router(Arc::new(drivers))).await;
+        let addr = spawn(readyz_router(Arc::new(drivers), Duration::from_secs(5), false)).await;
         let response = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(response.status(), 200);
     }
@@ -972,10 +1057,12 @@ mod tests {
         let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
         drivers.insert("good".to_string(), Box::new(FakeDriver { fail: false }));
         drivers.insert("bad".to_string(), Box::new(FakeDriver { fail: true }));
-        let addr = spawn(readyz_router(Arc::new(drivers))).await;
+        let addr = spawn(readyz_router(Arc::new(drivers), Duration::from_secs(5), false)).await;
         let response = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(response.status(), 503);
-        assert!(response.text().await.unwrap().contains("bad"), "the response should name the failing connection");
+        let body = response.text().await.unwrap();
+        assert_eq!(body, "not ready");
+        assert!(!body.contains("bad") && !body.contains("simulated failure"));
     }
 
     #[test]
@@ -1055,7 +1142,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_endpoint_reflects_requests_recorded_by_the_middleware() {
         let metrics = Arc::new(Metrics::new());
-        let router = apply_metrics(router().merge(metrics_router(metrics.clone())), metrics);
+        let router = apply_metrics(router().merge(metrics_router(metrics.clone(), false)), metrics);
         let addr = spawn(router).await;
 
         reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
@@ -1924,3 +2011,6 @@ mod m3_method_tests {
         assert_eq!(json["method"], "QUERY");
     }
 }
+
+#[cfg(test)]
+mod readyz_tests;

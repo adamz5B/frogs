@@ -50,6 +50,9 @@ pub const MAX_HTTP_RESPONSE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// to get right behind a reverse proxy without also handling
 /// `X-Forwarded-For`) that nothing in this server does yet, while a global
 /// cap is still a legitimate backend-protection safety valve on its own.
+/// It is not abuse protection: one client can use up everyone's allowance.
+/// `/readyz` no longer relies on this limiter to protect the databases (it
+/// caches its own result), so nothing here needs to be on for that.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitConfig {
@@ -265,7 +268,7 @@ impl TlsConfig {
 /// modes: `off` (default — the routes aren't even registered, not just
 /// hidden behind a check, same posture `readyz`/`metrics` have when their
 /// own feature is off), `localhost` (registered, but gated to the real TCP
-/// peer being loopback — see `server::docs_ui_localhost_gate`'s doc comment
+/// peer being loopback — see `server::localhost_gate`'s doc comment
 /// for what that does and doesn't cover), or `public` (no gating at all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -463,6 +466,15 @@ pub struct ServerConfig {
     /// a sensible default so `frogs run` has somewhere to bind.
     #[serde(default = "default_port")]
     pub port: u16,
+    /// The interface to listen on: an IP address or `localhost`. Missing means
+    /// `0.0.0.0` (every IPv4 interface). Never read directly: go through
+    /// `listen_ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Who may reach `/readyz` and `/metrics`; see `OperationalAccess`. Never
+    /// read directly: go through `operational_access`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_access: Option<OperationalAccess>,
     /// The URL prefix the API is mounted under, via `Router::nest` —
     /// empty by default (today's unprefixed behavior), regardless of
     /// whether this project also serves static content. Unlike
@@ -534,6 +546,8 @@ impl Default for ServerConfig {
             verifier_cache_max_entries: None,
             http_response_max_bytes: None,
             port: 8080,
+            host: None,
+            operational_access: None,
             api_root: String::new(),
             strict_open_api: Some(false),
             case_sensitive_methods: Some(false),
@@ -543,7 +557,56 @@ impl Default for ServerConfig {
     }
 }
 
+/// `config/server.json`'s `operationalAccess`: `public` serves `/readyz` and
+/// `/metrics` to anyone who can connect; `localhost` restricts them to a
+/// loopback TCP peer (`/healthz` is never restricted). An unknown value fails
+/// to parse rather than silently falling back to `public`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationalAccess {
+    #[default]
+    Public,
+    Localhost,
+}
+
+/// Parses a `host` setting into the address to bind. No DNS lookup ever happens:
+/// `localhost` (any ASCII case) is `127.0.0.1`, everything else must be an IP literal.
+/// `origin` names the file and field for the error message.
+pub fn parse_listen_host(raw: &str, origin: &str) -> Result<std::net::IpAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    trimmed.parse::<std::net::IpAddr>().map_err(|_| {
+        format!(
+            "{origin}: \"{raw}\" is not a valid listen address — use an IP address such as \"127.0.0.1\" (this machine only), \"0.0.0.0\" (every IPv4 interface) or \"::1\", or \"localhost\"; host names, zone ids, ports and brackets are not accepted"
+        )
+    })
+}
+
 impl ServerConfig {
+    /// The defaults for a newly generated project: listen on loopback only and
+    /// keep `/readyz`/`/metrics` local, so going public is a visible edit.
+    pub fn scaffold_default() -> Self {
+        ServerConfig {
+            host: Some("127.0.0.1".to_string()),
+            operational_access: Some(OperationalAccess::Localhost),
+            ..ServerConfig::default()
+        }
+    }
+
+    pub fn operational_access(&self) -> OperationalAccess {
+        self.operational_access.unwrap_or_default()
+    }
+
+    /// The address to bind: `host` parsed, or `0.0.0.0` when it is missing.
+    pub fn listen_ip(&self) -> Result<std::net::IpAddr, String> {
+        match &self.host {
+            Some(host) => parse_listen_host(host, "config/server.json: \"host\""),
+            None => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        }
+    }
+
     pub fn strict_open_api(&self) -> bool {
         self.strict_open_api.unwrap_or(false)
     }
@@ -888,6 +951,9 @@ mod strict_open_api_tests {
 
 #[cfg(test)]
 mod mtls_tests;
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod endpoint_symlinks_tests {

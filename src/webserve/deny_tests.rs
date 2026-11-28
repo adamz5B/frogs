@@ -505,6 +505,7 @@ fn page_problems_flags_a_denied_start_page_and_not_found_page_once_each() {
         allow_dot_paths: Vec::new(),
         start_page: "api/config/connections.json".to_string(),
         port: 8080,
+        host: None,
         not_found_page: Some(".frogs/run.json".to_string()),
         tls: Default::default(),
     };
@@ -525,6 +526,7 @@ fn page_problems_is_silent_for_servable_pages() {
         allow_dot_paths: Vec::new(),
         start_page: "index.html".to_string(),
         port: 8080,
+        host: None,
         not_found_page: Some("404.html".to_string()),
         tls: Default::default(),
     };
@@ -539,6 +541,7 @@ fn page_problems_counts_a_start_page_naming_the_webserve_json_tls_key() {
         allow_dot_paths: Vec::new(),
         start_page: "key.pem".to_string(),
         port: 8080,
+        host: None,
         not_found_page: None,
         tls: serde_json::from_str(r#"{ "mode": "manual", "manual": { "certPath": "cert.pem", "keyPath": "key.pem" } }"#).unwrap(),
     };
@@ -607,6 +610,7 @@ fn config_for(start_page: &str, not_found: Option<&str>) -> WebServeConfig {
         allow_dot_paths: Vec::new(),
         start_page: start_page.to_string(),
         port: 8080,
+        host: None,
         not_found_page: not_found.map(str::to_string),
         tls: Default::default(),
     }

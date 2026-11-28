@@ -339,6 +339,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -362,6 +363,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -383,6 +385,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -404,6 +407,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: Some("404.html".to_string()),
             tls: Default::default(),
         };
@@ -437,6 +441,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -465,6 +470,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -485,6 +491,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -538,6 +545,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -560,6 +568,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -585,6 +594,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -611,6 +621,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -639,6 +650,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };
@@ -669,6 +681,7 @@ mod tests {
             allow_dot_paths: Vec::new(),
             start_page: "index.html".to_string(),
             port: 8080,
+            host: None,
             not_found_page: None,
             tls: Default::default(),
         };

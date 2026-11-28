@@ -199,6 +199,16 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
         ),
     );
 
+    // The same bind-address decision `frogs run` makes; with both roles the refusal belongs to config/server.json.
+    let early_web = if root.join(crate::project::WEBSERVE_FILE).is_file() {
+        crate::webserve::load(&root.join(crate::project::WEBSERVE_FILE)).ok()
+    } else {
+        None
+    };
+    if let Err(message) = crate::commands::run::listen_decision(Some(&config.server), early_web.as_ref()) {
+        out.error("config", message);
+    }
+
     // Same read-only check generate makes before it writes anything: every
     // folder and file it would create must resolve inside the project.
     let boundary = crate::openapi::endpoint_tree::ProjectBoundary::new(root);
@@ -574,6 +584,17 @@ fn validate_web_lines(root: &Path, out: &mut Lines) {
     out.info("web", format!("webserve.json: OK (startPage: {})", config.start_page));
 
     let has_api = root.join(MANIFEST_FILE).is_file();
+    if has_api {
+        if let Ok(api_config) = Config::load(&crate::project::api_base(root))
+            && let Ok(decision) = crate::commands::run::listen_decision(Some(&api_config.server), Some(&config))
+        {
+            for note in decision.notes {
+                out.info("web", note);
+            }
+        }
+    } else if let Err(message) = crate::commands::run::listen_decision(None, Some(&config)) {
+        out.error("web", message);
+    }
     let mut protected = crate::webserve::ProtectedPaths::default();
     protected.add_dir("logging.directory", &crate::server::logging::resolve_log_directory(root, has_api).0);
     if has_api && let Ok(api_config) = Config::load(&crate::project::api_base(root)) {
@@ -855,6 +876,9 @@ mod mtls_tests;
 
 #[cfg(test)]
 mod ref_tests;
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod spec_hardening_tests {
