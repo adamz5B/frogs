@@ -391,21 +391,8 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
 
     if config.connections.is_empty() {
         out.info("connections", "SQL connections: none configured");
-    } else if opts.check_connections {
-        for (name, result) in crate::sql::try_connect_each(&config.connections).await {
-            match result {
-                Ok(()) => out.info("connections", format!("connection '{name}': OK")),
-                Err(e) => out.failure("connections", format!("connection '{name}': FAILED — {e}")),
-            }
-        }
     } else {
-        out.note(
-            "connections",
-            format!(
-                "{} SQL connection(s) were not opened (connection checks are off); opening one can create an absent SQLite database file",
-                config.connections.len()
-            ),
-        );
+        report_connections(out, &config, &api_dir, opts).await;
     }
 
     let method_case = crate::openapi::method_token::MethodCase::from_case_sensitive(config.server.case_sensitive_methods());
@@ -452,6 +439,78 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
     }
 
     Ok(())
+}
+
+/// The `connections:` section. Every settings problem is reported whether or not connections are opened; with checks
+/// on, each connection that passed is then connected and probed, with checks off nothing is dialled and no `caPath`
+/// file is read.
+async fn report_connections(out: &mut Lines, config: &Config, api_dir: &Path, opts: ValidateOptions) {
+    let scope = if opts.check_connections {
+        crate::sql::CheckScope::Full
+    } else {
+        crate::sql::CheckScope::NoIo
+    };
+    let (prepared, failures) = crate::sql::settings::prepare_connections_partial(&config.connections, api_dir, scope, &crate::sql::settings::process_env);
+
+    let mut network: Vec<&String> = prepared.settings.keys().collect();
+    network.sort();
+    for name in network {
+        let settings = &prepared.settings[name];
+        let (infos, notes) = crate::sql::settings::validate_lines(name, &config.connections[name].driver, settings);
+        for info in infos {
+            out.info("connections", info);
+        }
+        for note in notes {
+            out.note("connections", note);
+        }
+    }
+    for (_, note) in &prepared.notes {
+        out.note("connections", note.as_str());
+    }
+    for warning in &prepared.warnings {
+        out.warning("connections", warning.as_str());
+    }
+    if config
+        .errors
+        .get("datasource.sql.connection_failed")
+        .is_some_and(|definition| definition.expose_detail)
+    {
+        out.warning(
+            "connections",
+            "error code datasource.sql.connection_failed has exposeDetail: true — driver error text (which can name the database host and user) is sent to clients",
+        );
+    }
+    let mut failed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (name, failure) in &failures {
+        failed.insert(name.as_str());
+        match failure {
+            crate::sql::SqlError::Misconfigured(message) => out.failure("connections", message.as_str()),
+            other => out.failure("connections", format!("connection '{name}': FAILED — {other}")),
+        }
+    }
+
+    if opts.check_connections {
+        let checkable: std::collections::HashMap<String, crate::config::ConnectionConfig> = config
+            .connections
+            .iter()
+            .filter(|(name, _)| !failed.contains(name.as_str()))
+            .map(|(name, conn)| (name.clone(), conn.clone()))
+            .collect();
+        for (name, result) in crate::sql::try_connect_each(&checkable, &prepared).await {
+            match result {
+                Ok(()) => out.info("connections", format!("connection '{name}': OK")),
+                Err(e) => out.failure("connections", format!("connection '{name}': FAILED — {e}")),
+            }
+        }
+    } else {
+        out.note(
+            "connections",
+            format!(
+                "{} SQL connection(s) were not opened (connection checks are off); opening one can create an absent SQLite database file",
+                config.connections.len()
+            ),
+        );
+    }
 }
 
 /// The `mcp:` section: printed only when `features.mcp` is on or some endpoint file has an `mcp` block.
@@ -599,6 +658,7 @@ fn validate_web_lines(root: &Path, out: &mut Lines) {
     protected.add_dir("logging.directory", &crate::server::logging::resolve_log_directory(root, has_api).0);
     if has_api && let Ok(api_config) = Config::load(&crate::project::api_base(root)) {
         protected.add_tls(&api_config.server.tls, &crate::project::api_base(root));
+        protected.add_db_tls(&api_config.connections, &crate::project::api_base(root));
         protected.add_sqlite(&api_config.connections, root);
     }
 
@@ -1473,3 +1533,6 @@ mod m5_route_validate_tests {
 
 #[cfg(test)]
 mod http_limit_tests;
+
+#[cfg(test)]
+mod db_tls_tests;

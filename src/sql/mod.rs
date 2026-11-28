@@ -8,7 +8,10 @@ pub mod oracle;
 pub mod postgres;
 // Always compiled in — SQLite is a base feature, not optional. See
 // Cargo.toml's `[features]` block.
+pub(crate) mod settings;
 pub mod sqlite;
+
+pub(crate) use settings::{CheckScope, PreparedConnections, prepare_connections};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -51,6 +54,10 @@ pub enum SqlError {
     /// matching a driver-specific SQLSTATE/result code (see each driver's
     /// own `classify_query_error`).
     ConstraintViolation(String),
+    /// A `connections.json` entry that can never connect as written (bad field, unset `passwordEnv`, refused `tls`
+    /// combination). Produced only by `settings::prepare_connections`, before anything connects; a startup refusal,
+    /// never a request-time failure.
+    Misconfigured(String),
 }
 
 impl fmt::Display for SqlError {
@@ -59,6 +66,7 @@ impl fmt::Display for SqlError {
             SqlError::ConnectionFailed(msg) => write!(f, "connection failed: {msg}"),
             SqlError::QueryFailed(msg) => write!(f, "query failed: {msg}"),
             SqlError::ConstraintViolation(msg) => write!(f, "constraint violation: {msg}"),
+            SqlError::Misconfigured(msg) => write!(f, "invalid connection settings: {msg}"),
         }
     }
 }
@@ -244,6 +252,13 @@ pub trait SqlDriver: Send + Sync + std::fmt::Debug {
     /// as authored in `datasources/sql/<connection>/*.sql`) with `params`
     /// bound by name, returning every row of the result set.
     async fn query(&self, script: &str, params: &HashMap<String, SqlValue>) -> Result<Vec<SqlRow>, SqlError>;
+
+    /// Proves the connection really works. The sqlx and SQLite drivers already dial inside `connect`; the pooled
+    /// drivers (MSSQL, Oracle) build lazily, so they override this to take a connection from the pool. Called only
+    /// by `try_connect_each`, never by `frogs run`.
+    async fn probe(&self) -> Result<(), SqlError> {
+        Ok(())
+    }
 }
 
 /// Connects one entry to a compiled-in driver implementation. A connection
@@ -254,16 +269,25 @@ pub trait SqlDriver: Send + Sync + std::fmt::Debug {
 /// fast on the first bad connection — the right posture for actually
 /// starting the server) and `try_connect_each` (tries every connection
 /// independently — what `frogs validate` needs instead).
-async fn connect_one(name: &str, conn: &ConnectionConfig) -> Result<Box<dyn SqlDriver>, SqlError> {
+async fn connect_one(name: &str, conn: &ConnectionConfig, prepared: &PreparedConnections) -> Result<Box<dyn SqlDriver>, SqlError> {
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mssql", feature = "oracle"))]
+    let settings = || {
+        prepared
+            .settings
+            .get(name)
+            .ok_or_else(|| SqlError::Misconfigured(format!("connection '{name}' was not prepared (internal error)")))
+    };
+    #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "mssql", feature = "oracle")))]
+    let _ = prepared;
     match conn.driver.as_str() {
         #[cfg(feature = "postgres")]
-        "postgres" => Ok(Box::new(postgres::PostgresDriver::connect(conn).await?)),
+        "postgres" => Ok(Box::new(postgres::PostgresDriver::connect(settings()?).await?)),
         #[cfg(feature = "mysql")]
-        "mysql" => Ok(Box::new(mysql::MySqlDriver::connect(conn).await?)),
+        "mysql" => Ok(Box::new(mysql::MySqlDriver::connect(settings()?).await?)),
         #[cfg(feature = "mssql")]
-        "mssql" => Ok(Box::new(mssql::MssqlDriver::connect(conn).await?)),
+        "mssql" => Ok(Box::new(mssql::MssqlDriver::connect(settings()?).await?)),
         #[cfg(feature = "oracle")]
-        "oracle" => Ok(Box::new(oracle::OracleDriver::connect(conn).await?)),
+        "oracle" => Ok(Box::new(oracle::OracleDriver::connect(settings()?).await?)),
         "sqlite" => Ok(Box::new(sqlite::SqliteDriver::connect(conn).await?)),
         other => Err(SqlError::ConnectionFailed(format!(
             "connection '{name}' uses driver '{other}', which isn't compiled into this binary \
@@ -275,10 +299,10 @@ async fn connect_one(name: &str, conn: &ConnectionConfig) -> Result<Box<dyn SqlD
 /// Connects every entry in `connections.json`. Fails fast on the first bad
 /// connection — `frogs run` has no use for a half-connected set of drivers,
 /// so there's no reason to keep trying the rest once one has already failed.
-pub async fn connect_all(connections: &HashMap<String, ConnectionConfig>) -> Result<HashMap<String, Box<dyn SqlDriver>>, SqlError> {
+pub async fn connect_all(connections: &HashMap<String, ConnectionConfig>, prepared: &PreparedConnections) -> Result<HashMap<String, Box<dyn SqlDriver>>, SqlError> {
     let mut drivers: HashMap<String, Box<dyn SqlDriver>> = HashMap::new();
     for (name, conn) in connections {
-        drivers.insert(name.clone(), connect_one(name, conn).await?);
+        drivers.insert(name.clone(), connect_one(name, conn, prepared).await?);
     }
     Ok(drivers)
 }
@@ -288,13 +312,26 @@ pub async fn connect_all(connections: &HashMap<String, ConnectionConfig>) -> Res
 /// picture of what's broken in one pass, which is what `frogs validate`
 /// needs; `connect_all`'s fail-fast posture would only ever report the
 /// first problem found.
-pub async fn try_connect_each(connections: &HashMap<String, ConnectionConfig>) -> Vec<(String, Result<(), SqlError>)> {
+pub async fn try_connect_each(connections: &HashMap<String, ConnectionConfig>, prepared: &PreparedConnections) -> Vec<(String, Result<(), SqlError>)> {
     let mut results = Vec::new();
     for (name, conn) in connections {
-        results.push((name.clone(), connect_one(name, conn).await.map(|_driver| ())));
+        let outcome = match connect_one(name, conn, prepared).await {
+            Ok(driver) => driver.probe().await,
+            Err(e) => Err(e),
+        };
+        results.push((name.clone(), outcome));
     }
     results
 }
+
+#[cfg(test)]
+mod tls_stub_tests;
+
+#[cfg(test)]
+mod transport_options_tests;
+
+#[cfg(test)]
+mod live_db_tests;
 
 #[cfg(test)]
 mod tests {
@@ -317,7 +354,7 @@ mod tests {
             },
         );
 
-        let err = connect_all(&connections)
+        let err = connect_all(&connections, &PreparedConnections::default())
             .await
             .expect_err("a connection whose driver isn't compiled in must fail startup, not be silently skipped");
 
@@ -330,7 +367,9 @@ mod tests {
     #[tokio::test]
     async fn no_connections_configured_is_not_an_error() {
         let connections = HashMap::new();
-        let drivers = connect_all(&connections).await.expect("an empty connections map is a valid, if unusual, project");
+        let drivers = connect_all(&connections, &PreparedConnections::default())
+            .await
+            .expect("an empty connections map is a valid, if unusual, project");
         assert!(drivers.is_empty());
     }
 
@@ -356,7 +395,7 @@ mod tests {
             },
         );
 
-        let results = try_connect_each(&connections).await;
+        let results = try_connect_each(&connections, &PreparedConnections::default()).await;
         assert_eq!(results.len(), 2, "both connections must be attempted, not just the first");
 
         let by_name: HashMap<&str, &Result<(), SqlError>> = results.iter().map(|(name, result)| (name.as_str(), result)).collect();
@@ -366,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_connect_each_of_an_empty_map_is_an_empty_report() {
-        let results = try_connect_each(&HashMap::new()).await;
+        let results = try_connect_each(&HashMap::new(), &PreparedConnections::default()).await;
         assert!(results.is_empty());
     }
 

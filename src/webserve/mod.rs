@@ -4,6 +4,9 @@ mod serve;
 #[cfg(test)]
 mod deny_tests;
 
+#[cfg(test)]
+mod db_tls_deny_tests;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

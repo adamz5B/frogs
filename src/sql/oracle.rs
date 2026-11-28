@@ -43,13 +43,16 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{Datelike, Timelike};
 use oracle_rs::types::OracleTimestamp;
-use oracle_rs::{Config, OracleType, Row as OracleRow, Statement, StatementType, Value as OracleValue};
+use oracle_rs::{Config, OracleType, Row as OracleRow, Statement, StatementType, TlsConfig, Value as OracleValue};
 
+use super::settings::{DbTlsMode, NetworkSettings, Redactor};
 use super::{SqlDriver, SqlError, SqlRow, SqlValue, sql_value_to_json};
-use crate::config::ConnectionConfig;
 
 pub struct OracleDriver {
     pool: deadpool_oracle::Pool,
+    redactor: Redactor,
+    /// Kept only so the snapshot file is removed when the driver is dropped.
+    _ca_snapshot: Option<CaSnapshot>,
 }
 
 /// Hand-written rather than `#[derive(Debug)]`, for the same reason as
@@ -63,89 +66,102 @@ impl std::fmt::Debug for OracleDriver {
     }
 }
 
-/// Pure connection settings pulled out of `connections.json`, kept separate
-/// from `deadpool_oracle`'s own `Config`/`PoolBuilder` construction — same
-/// reason as `mssql::MssqlConnectionSettings`: unit-testable without
-/// actually dialing a server.
-struct OracleConnectionSettings {
-    host: String,
-    port: u16,
-    service_name: String,
-    user: String,
-    password: String,
+/// A private, single-use copy of the `caPath` bytes. oracle-rs can only read its CA from a file path, so the bytes
+/// frogs already read and validated at startup are written to a file created with `create_new` (and mode 0600 on
+/// Unix, from creation, never by a later chmod) and that path is what oracle-rs gets. Replacing the original CA file
+/// after startup therefore changes nothing, and removing the snapshot makes the next handshake fail rather than fall
+/// back to other roots. A file left behind by a crash holds only a public CA certificate. On Windows the per-user
+/// temp directory's ACL is what protects it.
+#[derive(Debug)]
+pub(crate) struct CaSnapshot {
+    path: std::path::PathBuf,
 }
 
-/// `serviceName` (camelCase, matching `passwordEnv`/`apiRoot`'s own
-/// convention) and `user` are both hard-required, unlike every other
-/// driver's own `build_connection_url`/`build_connection_settings`:
-///
-/// - An Oracle listener has no usable default service name/SID the way
-///   Postgres/MySQL/SQL Server have a default database — connecting to
-///   *something* by default (`build_connect_string`) would silently target
-///   whatever the listener happens to resolve an empty/absent service to,
-///   which isn't a safe guess to make on a project's behalf.
-/// - There's no universally-safe Oracle admin account to fall back to the
-///   way `mssql.rs` defaults to `"sa"`: Oracle's own conventional admin
-///   accounts (`SYS`, `SYSTEM`) carry elevated privileges that shouldn't be
-///   silently assumed for an unconfigured connection.
-fn build_connection_settings(config: &ConnectionConfig) -> Result<OracleConnectionSettings, SqlError> {
-    let get_str = |key: &str| -> Option<String> { config.settings.get(key).and_then(|v| v.as_str()).map(str::to_string) };
+impl CaSnapshot {
+    pub(crate) fn create(pem: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let dir = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = dir.join(format!("frogs-oracle-ca-{}.pem", uuid::Uuid::new_v4().simple()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(pem).and_then(|()| file.flush()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e);
+                    }
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not pick an unused snapshot file name"))
+    }
 
-    let host = get_str("host").unwrap_or_else(|| "localhost".to_string());
-    let port = config.settings.get("port").and_then(serde_json::Value::as_u64).unwrap_or(1521) as u16;
-    let service_name = get_str("serviceName")
-        .ok_or_else(|| SqlError::ConnectionFailed("connection is missing required 'serviceName' setting (no default is safe to assume)".to_string()))?;
-    let user = get_str("user").ok_or_else(|| SqlError::ConnectionFailed("connection is missing required 'user' setting (no default is safe to assume)".to_string()))?;
-    let password = match get_str("passwordEnv") {
-        Some(env_name) => std::env::var(&env_name).unwrap_or_default(),
-        None => String::new(),
-    };
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
 
-    Ok(OracleConnectionSettings {
-        host,
-        port,
-        service_name,
-        user,
-        password,
-    })
+impl Drop for CaSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl OracleDriver {
-    /// # TLS posture (deliberate scope cut — plaintext by default)
+    /// # TLS posture
     ///
-    /// `oracle-rs` 0.1.7 exposes `Config::with_tls()` (encrypts via TCPS,
-    /// verifying the server certificate against the system/public root CA
-    /// store) and, on its `TlsConfig`, a `danger_accept_invalid_certs()`
-    /// builder method that looks like a direct equivalent of `mssql.rs`'s
-    /// own `.trust_cert()` ("encrypt the transport, don't require a trusted
-    /// CA chain"). It is not: reading `transport::tls::TlsConfig::build_client_config`
-    /// (the function that actually builds the `rustls::ClientConfig` used
-    /// for the handshake) shows the `verify_server` flag that
-    /// `danger_accept_invalid_certs()` sets is never consulted there —
-    /// `build_client_config` always calls
-    /// `ClientConfig::builder().with_root_certificates(root_store)`, which
-    /// performs full certificate-chain verification against whichever root
-    /// store was configured (the system/public roots, absent an explicit CA
-    /// cert or wallet), regardless of `verify_server`. In this crate version,
-    /// there is no working "encrypted but unverified" posture: enabling TLS
-    /// against a self-signed or internal-CA Oracle instance (the normal case
-    /// for a dev/CI/on-prem deployment, and exactly what this driver's own
-    /// live-instance testing targets) fails certificate verification with no
-    /// available bypass short of an Oracle wallet or a custom CA cert file —
-    /// both out of scope for this pass.
+    /// Plaintext unless `tls.mode` is `verify-full`: absent and `disable` both mean no transport encryption (each
+    /// weak, non-loopback connection is warned about at startup), which is what this driver always did.
     ///
-    /// Given that, this build connects to Oracle in **plaintext** by default
-    /// (`oracle_rs::Config`'s own default `TlsMode::Disable`) — a deliberate,
-    /// documented scope cut, not a silent omission. A future pass adding real
-    /// wallet/CA-cert configuration should revisit this doc comment.
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, SqlError> {
-        let settings = build_connection_settings(config)?;
-        let oracle_config = Config::new(settings.host, settings.port, settings.service_name, settings.user, settings.password);
+    /// `oracle-rs` 0.1.7 can verify a server certificate, but it can't encrypt *without* verifying: the
+    /// `danger_accept_invalid_certs()` builder sets a flag that `TlsConfig::build_client_config` never reads, and
+    /// the handshake always validates the chain against the configured roots and the host name. So the only TLS
+    /// mode on offer is `verify-full`: against the public (webpki) roots, or against only the CA in `caPath` (which
+    /// replaces the roots rather than adding to them). `require` and `prefer` are refused during settings
+    /// validation instead of quietly doing something weaker.
+    pub(crate) async fn connect(settings: &NetworkSettings) -> Result<Self, SqlError> {
+        let redactor = Redactor::new(&settings.password);
+        let service_name = settings
+            .service_name
+            .clone()
+            .ok_or_else(|| SqlError::Misconfigured("missing required 'serviceName' setting".to_string()))?;
+        let mut oracle_config = Config::new(settings.host.clone(), settings.port, service_name, settings.user.clone(), settings.password.clone());
+        let mut ca_snapshot = None;
+        if settings.tls.mode == DbTlsMode::VerifyFull {
+            let mut tls = TlsConfig::new();
+            if let Some(pem) = &settings.tls.ca_pem {
+                let snapshot = CaSnapshot::create(pem).map_err(|e| SqlError::Misconfigured(format!("could not write the CA snapshot file: {e}")))?;
+                let path = snapshot
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| SqlError::Misconfigured("the temporary directory path is not valid Unicode".to_string()))?
+                    .to_string();
+                tls = tls.with_ca_cert(path);
+                ca_snapshot = Some(snapshot);
+            } else if settings.tls.ca_path_as_written.is_some() {
+                return Err(SqlError::Misconfigured("tls.caPath was not read (internal error)".to_string()));
+            }
+            oracle_config = oracle_config.tls_config(tls);
+        }
         let pool = deadpool_oracle::PoolBuilder::new(oracle_config)
             .max_size(super::DEFAULT_POOL_MAX_CONNECTIONS as usize)
             .build()
-            .map_err(|e| SqlError::ConnectionFailed(e.to_string()))?;
-        Ok(Self { pool })
+            .map_err(|e| SqlError::ConnectionFailed(redactor.text(&e)))?;
+        Ok(Self {
+            pool,
+            redactor,
+            _ca_snapshot: ca_snapshot,
+        })
     }
 }
 
@@ -158,18 +174,29 @@ impl SqlDriver for OracleDriver {
             .map(|name| sql_value_to_oracle_value(params.get(name).cloned().unwrap_or(SqlValue::Null)))
             .collect();
 
-        let conn = self.pool.get().await.map_err(|e| SqlError::ConnectionFailed(e.to_string()))?;
+        let conn = self.pool.get().await.map_err(|e| SqlError::ConnectionFailed(self.redactor.text(&e)))?;
 
-        let result = conn.execute(&translated, &values).await.map_err(classify_query_error)?;
+        let result = conn.execute(&translated, &values).await.map_err(|e| classify_query_error(e, &self.redactor))?;
 
         // See this module's own doc comment ("Transactions"): a SELECT is
         // read-only, so committing after it would just be a wasted
         // round-trip — everything else needs an explicit commit to persist.
         if Statement::new(translated.as_str()).statement_type() != StatementType::Query {
-            conn.commit().await.map_err(classify_query_error)?;
+            conn.commit().await.map_err(|e| classify_query_error(e, &self.redactor))?;
         }
 
         result.rows.iter().map(|row| convert_row(&result.columns, row)).collect()
+    }
+
+    async fn probe(&self) -> Result<(), SqlError> {
+        match tokio::time::timeout(std::time::Duration::from_secs(super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS), self.pool.get()).await {
+            Ok(Ok(_connection)) => Ok(()),
+            Ok(Err(e)) => Err(SqlError::ConnectionFailed(self.redactor.text(&e))),
+            Err(_) => Err(SqlError::ConnectionFailed(format!(
+                "no connection within {} seconds",
+                super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS
+            ))),
+        }
     }
 }
 
@@ -224,13 +251,13 @@ impl SqlDriver for OracleDriver {
 /// still needed; if a future version surfaces the real code instead of
 /// resetting the connection, the numeric match above should already handle
 /// it correctly with no further changes here.
-fn classify_query_error(e: oracle_rs::Error) -> SqlError {
+fn classify_query_error(e: oracle_rs::Error, redactor: &Redactor) -> SqlError {
     match &e {
         oracle_rs::Error::OracleError {
             code: 1 | 2291 | 2292 | 1400 | 2290,
             ..
-        } => SqlError::ConstraintViolation(e.to_string()),
-        _ => SqlError::QueryFailed(e.to_string()),
+        } => SqlError::ConstraintViolation(redactor.text(&e)),
+        _ => SqlError::QueryFailed(redactor.text(&e)),
     }
 }
 
@@ -429,6 +456,7 @@ fn convert_row(columns: &[oracle_rs::ColumnInfo], row: &OracleRow) -> Result<Sql
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConnectionConfig;
 
     #[test]
     fn translates_a_single_named_param() {
@@ -530,17 +558,21 @@ mod tests {
         assert!(occurrences.is_empty());
     }
 
-    fn config_with(settings: &[(&str, serde_json::Value)]) -> ConnectionConfig {
-        ConnectionConfig {
+    fn settings_with(overrides: &[(&str, serde_json::Value)], lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>) -> Result<NetworkSettings, Vec<String>> {
+        let conn = ConnectionConfig {
             driver: "oracle".to_string(),
-            settings: settings.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        }
+            settings: overrides.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        };
+        super::super::settings::resolve_network_settings("t", &conn, std::path::Path::new(""), super::super::settings::CheckScope::Full, lookup).map(|r| r.settings)
+    }
+
+    fn no_env(_: &str) -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotPresent)
     }
 
     #[test]
     fn defaults_host_and_port_when_not_configured() {
-        let config = config_with(&[("serviceName", serde_json::json!("FREEPDB1")), ("user", serde_json::json!("system"))]);
-        let settings = build_connection_settings(&config).unwrap();
+        let settings = settings_with(&[("serviceName", serde_json::json!("FREEPDB1")), ("user", serde_json::json!("system"))], &no_env).unwrap();
         assert_eq!(settings.host, "localhost");
         assert_eq!(settings.port, 1521);
         assert_eq!(settings.password, "");
@@ -548,96 +580,92 @@ mod tests {
 
     #[test]
     fn uses_explicit_host_and_port_when_configured() {
-        let config = config_with(&[
-            ("host", serde_json::json!("db.internal")),
-            ("port", serde_json::json!(1522)),
-            ("serviceName", serde_json::json!("FREEPDB1")),
-            ("user", serde_json::json!("system")),
-        ]);
-        let settings = build_connection_settings(&config).unwrap();
+        let settings = settings_with(
+            &[
+                ("host", serde_json::json!("db.internal")),
+                ("port", serde_json::json!(1522)),
+                ("serviceName", serde_json::json!("FREEPDB1")),
+                ("user", serde_json::json!("system")),
+            ],
+            &no_env,
+        )
+        .unwrap();
         assert_eq!(settings.host, "db.internal");
         assert_eq!(settings.port, 1522);
     }
 
-    /// Unlike every other driver's own `build_connection_settings`/
-    /// `build_connection_url` (which all default a missing database/service
-    /// name to something usable), a missing `serviceName` here is a hard
-    /// error — see this module's own doc comment on `build_connection_settings`
-    /// for why no default is safe to assume for Oracle specifically.
+    /// Unlike every other driver (which all default a missing database to
+    /// something usable), a missing `serviceName` is a hard error: no default
+    /// service name is safe to assume for an Oracle listener.
     #[test]
     fn a_missing_service_name_is_a_hard_error_with_no_default() {
-        let config = config_with(&[("user", serde_json::json!("system"))]);
-        let err = match build_connection_settings(&config) {
-            Err(e) => e,
-            Ok(_) => panic!("serviceName has no safe default and must be required"),
-        };
-        let SqlError::ConnectionFailed(msg) = err else {
-            unreachable!("build_connection_settings only ever returns ConnectionFailed")
-        };
-        assert!(msg.contains("serviceName"), "error message should name the missing setting, got: {msg}");
+        let problems = settings_with(&[("user", serde_json::json!("system"))], &no_env).expect_err("serviceName has no safe default and must be required");
+        assert!(
+            problems.iter().any(|p| p.contains("serviceName")),
+            "error should name the missing setting, got: {problems:?}"
+        );
     }
 
-    /// Same reasoning as the missing-`serviceName` case above, but for
-    /// `user`: unlike `mssql.rs`'s own default of `"sa"`, there's no
-    /// universally-safe Oracle admin account to fall back to (see this
-    /// module's own doc comment).
+    /// Same reasoning for `user`: unlike `mssql.rs`'s own default of `"sa"`,
+    /// there's no universally-safe Oracle admin account to fall back to.
     #[test]
     fn a_missing_user_is_a_hard_error_with_no_default() {
-        let config = config_with(&[("serviceName", serde_json::json!("FREEPDB1"))]);
-        let err = match build_connection_settings(&config) {
-            Err(e) => e,
-            Ok(_) => panic!("user has no safe default and must be required"),
-        };
-        let SqlError::ConnectionFailed(msg) = err else {
-            unreachable!("build_connection_settings only ever returns ConnectionFailed")
-        };
-        assert!(msg.contains("user"), "error message should name the missing setting, got: {msg}");
+        let problems = settings_with(&[("serviceName", serde_json::json!("FREEPDB1"))], &no_env).expect_err("user has no safe default and must be required");
+        assert!(
+            problems.iter().any(|p| p.contains("user")),
+            "error should name the missing setting, got: {problems:?}"
+        );
     }
 
     #[test]
     fn resolves_the_password_from_the_named_env_var() {
-        // SAFETY: this test doesn't run concurrently with anything else
-        // that reads/writes this specific env var.
-        unsafe {
-            std::env::set_var("FROGS_TEST_ORACLE_PASSWORD", "s3cret");
-        }
-        let config = config_with(&[
-            ("serviceName", serde_json::json!("FREEPDB1")),
-            ("user", serde_json::json!("system")),
-            ("passwordEnv", serde_json::json!("FROGS_TEST_ORACLE_PASSWORD")),
-        ]);
-        let settings = build_connection_settings(&config).unwrap();
+        let lookup = |name: &str| {
+            if name == "FROGS_TEST_ORACLE_PASSWORD" {
+                Ok("s3cret".to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        };
+        let settings = settings_with(
+            &[
+                ("serviceName", serde_json::json!("FREEPDB1")),
+                ("user", serde_json::json!("system")),
+                ("passwordEnv", serde_json::json!("FROGS_TEST_ORACLE_PASSWORD")),
+            ],
+            &lookup,
+        )
+        .unwrap();
         assert_eq!(settings.password, "s3cret");
     }
 
     #[test]
-    fn an_unset_password_env_var_falls_back_to_an_empty_password_not_an_error() {
-        let config = config_with(&[
-            ("serviceName", serde_json::json!("FREEPDB1")),
-            ("user", serde_json::json!("system")),
-            ("passwordEnv", serde_json::json!("FROGS_TEST_ORACLE_PASSWORD_DEFINITELY_UNSET")),
-        ]);
-        let settings = build_connection_settings(&config).unwrap();
-        assert_eq!(settings.password, "");
+    fn an_unset_password_env_var_is_a_misconfiguration_naming_the_variable() {
+        let problems = settings_with(
+            &[
+                ("serviceName", serde_json::json!("FREEPDB1")),
+                ("user", serde_json::json!("system")),
+                ("passwordEnv", serde_json::json!("FROGS_TEST_ORACLE_PASSWORD_DEFINITELY_UNSET")),
+            ],
+            &no_env,
+        )
+        .expect_err("an unset passwordEnv must be refused");
+        assert!(problems.iter().any(|p| p.contains("FROGS_TEST_ORACLE_PASSWORD_DEFINITELY_UNSET")));
     }
 
     #[test]
     fn a_completely_unset_password_env_key_also_defaults_to_an_empty_password() {
-        let config = config_with(&[("serviceName", serde_json::json!("FREEPDB1")), ("user", serde_json::json!("system"))]);
-        let settings = build_connection_settings(&config).unwrap();
+        let settings = settings_with(&[("serviceName", serde_json::json!("FREEPDB1")), ("user", serde_json::json!("system"))], &no_env).unwrap();
         assert_eq!(settings.password, "");
     }
 
-    /// Builds a `ConnectionConfig` from discrete `ORACLE_TEST_*` env vars,
-    /// same shape as `mssql.rs`'s own `config_from_env` — `deadpool-oracle`'s
-    /// own config is field-based, not URL-based, so there's no single
-    /// connection-string shape to hand it in the first place. Only the
+    /// Builds the driver's settings from discrete `ORACLE_TEST_*` env vars,
+    /// same shape as `mssql.rs`'s own `config_from_env`. Only the
     /// password is required to be set explicitly to gate these tests; every
     /// other field defaults to a value that matches the
     /// `gvenzl/oracle-free:23-slim` Docker image's own defaults (host/port
     /// for a locally-published container, `FREEPDB1`'s the image's own
     /// default pluggable database, `system` its own default admin user).
-    fn config_from_env() -> ConnectionConfig {
+    fn config_from_env() -> NetworkSettings {
         const PASSWORD_ENV: &str = "ORACLE_TEST_PASSWORD";
         std::env::var(PASSWORD_ENV).expect(
             "set ORACLE_TEST_PASSWORD (and optionally ORACLE_TEST_HOST/ORACLE_TEST_PORT/ORACLE_TEST_SERVICE_NAME/ORACLE_TEST_USER) to a reachable Oracle instance to run this test",
@@ -647,13 +675,20 @@ mod tests {
         let service_name = std::env::var("ORACLE_TEST_SERVICE_NAME").unwrap_or_else(|_| "FREEPDB1".to_string());
         let user = std::env::var("ORACLE_TEST_USER").unwrap_or_else(|_| "system".to_string());
 
-        config_with(&[
-            ("host", serde_json::json!(host)),
-            ("port", serde_json::json!(port)),
-            ("serviceName", serde_json::json!(service_name)),
-            ("user", serde_json::json!(user)),
-            ("passwordEnv", serde_json::json!(PASSWORD_ENV)),
-        ])
+        let conn = ConnectionConfig {
+            driver: "oracle".to_string(),
+            settings: [
+                ("host", serde_json::json!(host)),
+                ("port", serde_json::json!(port)),
+                ("serviceName", serde_json::json!(service_name)),
+                ("user", serde_json::json!(user)),
+                ("passwordEnv", serde_json::json!(PASSWORD_ENV)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        };
+        super::super::settings::network_settings_for_test(&conn, &super::super::settings::process_env)
     }
 
     /// Runs an idempotent `DROP TABLE <name>` via Oracle's own idiomatic
@@ -693,8 +728,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn queries_a_real_oracle_instance() {
-        let config = config_from_env();
-        let driver = OracleDriver::connect(&config).await.expect("failed to connect");
+        let settings = config_from_env();
+        let driver = OracleDriver::connect(&settings).await.expect("failed to connect");
 
         drop_table_if_exists(&driver, "frogs_oracle_smoke_test").await;
         driver
@@ -758,8 +793,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_unique_constraint_violation_currently_falls_back_to_query_failed_a_documented_oracle_rs_limitation() {
-        let config = config_from_env();
-        let driver = OracleDriver::connect(&config).await.expect("failed to connect");
+        let settings = config_from_env();
+        let driver = OracleDriver::connect(&settings).await.expect("failed to connect");
 
         drop_table_if_exists(&driver, "frogs_oracle_constraint_test").await;
         driver
@@ -801,8 +836,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_repeated_bind_name_resolves_to_the_same_value_at_every_occurrence() {
-        let config = config_from_env();
-        let driver = OracleDriver::connect(&config).await.expect("failed to connect");
+        let settings = config_from_env();
+        let driver = OracleDriver::connect(&settings).await.expect("failed to connect");
 
         drop_table_if_exists(&driver, "frogs_oracle_repeated_bind_test").await;
         driver

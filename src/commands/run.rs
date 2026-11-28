@@ -493,7 +493,15 @@ async fn build_api_router_with_protected(root: &Path, web_role: bool) -> io::Res
         "",
     )?;
 
-    let drivers = match crate::sql::connect_all(&config.connections).await {
+    // Config-class problems with a connection (an unset passwordEnv, a refused `tls` combination, a bad port) are a
+    // refusal, not a connect failure: after every refusal above and before connect, bind and pidfile.
+    let prepared = crate::sql::prepare_connections(&config.connections, &api_dir, crate::sql::CheckScope::Full)
+        .map_err(|failures| crate::sql::settings::refusal_error(&failures))?;
+    for warning in &prepared.warnings {
+        tracing::warn!("{warning}");
+    }
+
+    let drivers = match crate::sql::connect_all(&config.connections, &prepared).await {
         Ok(drivers) => drivers,
         Err(err) => {
             eprintln!("error: {err}");
@@ -504,6 +512,7 @@ async fn build_api_router_with_protected(root: &Path, web_role: bool) -> io::Res
 
     let mut protected = ProtectedPaths::default();
     protected.add_tls(&config.server.tls, &api_dir);
+    protected.add_db_tls(&config.connections, &api_dir);
     protected.add_sqlite(&config.connections, root);
 
     let (router, server_config) = assemble_api_router(root, config, Arc::new(drivers), None, openapi_document, endpoint_tree).await?;
@@ -909,7 +918,11 @@ pub(crate) fn precheck_security_for_service(root: &Path) -> io::Result<()> {
             },
             REGISTERED_SERVICE_SECURITY_HINT,
         )?;
+        // Environment-independent subset only: the operator's shell isn't the service's environment or account.
+        crate::sql::prepare_connections(&config.connections, &api_dir, crate::sql::CheckScope::EnvIndependent)
+            .map_err(|failures| crate::sql::settings::refusal_error(&failures))?;
         protected.add_tls(&config.server.tls, &api_dir);
+        protected.add_db_tls(&config.connections, &api_dir);
         protected.add_sqlite(&config.connections, root);
     }
     if has_web {
@@ -3125,6 +3138,12 @@ mod ref_tests;
 
 #[cfg(test)]
 mod mcp_tests;
+
+#[cfg(test)]
+mod db_settings_tests;
+
+#[cfg(test)]
+mod db_exposure_tests;
 
 #[cfg(test)]
 mod already_running_tests {

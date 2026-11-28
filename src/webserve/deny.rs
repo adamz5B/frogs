@@ -106,6 +106,19 @@ impl ProtectedPaths {
         }
     }
 
+    /// `tls.caPath` of a network connection, resolved like `tls.manual.certPath`: never servable, even when it sits
+    /// outside `api/`.
+    pub(crate) fn add_db_tls(&mut self, connections: &HashMap<String, ConnectionConfig>, base: &Path) {
+        let mut names: Vec<&String> = connections.keys().collect();
+        names.sort();
+        for name in names {
+            let ca_path = connections[name].settings.get("tls").and_then(|tls| tls.get("caPath")).and_then(|path| path.as_str());
+            if let Some(ca_path) = ca_path {
+                self.add_path(&format!("connections.{name}.tls.caPath"), base, ca_path);
+            }
+        }
+    }
+
     /// A relative database path is resolved against the process working
     /// directory by the driver, but a registered service runs with the
     /// project root as its working directory, so both are protected.

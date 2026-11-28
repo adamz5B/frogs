@@ -21,7 +21,11 @@ async fn project_describe_returns_names_and_drivers_only_never_connection_settin
     let response = one(&s, call(1, "project_describe", json!({}))).await;
     let text = response["result"]["content"][0]["text"].as_str().unwrap().to_string();
     let value = tool_text(&response);
-    assert_eq!(value["connections"], json!([{ "name": "db", "driver": "postgres" }]));
+    let connections = value["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0]["name"], "db");
+    assert_eq!(connections[0]["driver"], "postgres");
+    assert!(connections[0]["tlsMode"].is_string(), "a network connection reports its tls mode label");
     assert_eq!(value["schemes"], json!(["apiKeyAuth"]));
     assert_eq!(value["roles"], json!({ "api": true, "web": false }));
     for secret in ["internal-host.example", "svc-user", "SECRET_ENV_NAME", "passwordEnv"] {

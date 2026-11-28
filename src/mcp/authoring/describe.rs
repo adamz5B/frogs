@@ -51,7 +51,17 @@ pub(super) fn project_describe(root: &Path) -> Result<Value, ToolFailure> {
     let config = load_config(root)?;
     let mode = MethodCase::from_case_sensitive(config.server.case_sensitive_methods());
 
-    let mut connections: Vec<(&String, &str)> = config.connections.iter().map(|(name, c)| (name, c.driver.as_str())).collect();
+    let mut connections: Vec<(&String, &str, Option<String>)> = config
+        .connections
+        .iter()
+        .map(|(name, c)| {
+            (
+                name,
+                c.driver.as_str(),
+                crate::sql::settings::describe_tls_mode(c, &crate::sql::settings::process_env),
+            )
+        })
+        .collect();
     connections.sort();
     let mut schemes: Vec<&String> = config.security.schemes.keys().collect();
     schemes.sort();
@@ -62,7 +72,15 @@ pub(super) fn project_describe(root: &Path) -> Result<Value, ToolFailure> {
     out["strictOpenApi"] = json!(config.server.strict_open_api());
     out["endpointSymlinks"] = json!(config.server.endpoint_symlinks().as_str());
     out["caseSensitiveMethods"] = json!(config.server.case_sensitive_methods());
-    out["connections"] = Value::Array(connections.into_iter().map(|(name, driver)| json!({ "name": name, "driver": driver })).collect());
+    out["connections"] = Value::Array(
+        connections
+            .into_iter()
+            .map(|(name, driver, tls_mode)| match tls_mode {
+                Some(mode) => json!({ "name": name, "driver": driver, "tlsMode": mode }),
+                None => json!({ "name": name, "driver": driver }),
+            })
+            .collect(),
+    );
     out["schemes"] = json!(schemes);
 
     let tree = crate::commands::run::scan_endpoint_tree(root, &config.server);

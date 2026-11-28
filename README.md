@@ -62,6 +62,21 @@ cargo build-standalone                       # statically-linked-CRT Windows bui
 
 A project's `connections.json` fails fast at startup if it names a driver the binary wasn't built with.
 
+Network connections (postgres, mysql, mssql, oracle) can declare how the database link is secured. Passwords come only from the environment variable named by `passwordEnv` (an unset variable refuses startup), and no connection URL is ever built, so special characters in passwords are safe:
+
+```json
+{
+  "vehicles_db": {
+    "driver": "postgres", "host": "db.internal", "port": 5432,
+    "database": "vehicles", "user": "app",
+    "passwordEnv": "VEHICLES_DB_PASSWORD",
+    "tls": { "mode": "verify-full", "caPath": "certs/db-ca.pem" }
+  }
+}
+```
+
+`mode` is `disable`, `prefer`, `require` or `verify-full`; `caPath` (relative to `api/`) adds a trusted CA. Without `tls`, each driver keeps its previous behaviour (Postgres/MySQL `prefer`, MSSQL encrypted but unverified, Oracle plaintext) and a non-loopback host gets a startup warning; the default is planned to become `verify-full` in v0.2.0. `frogs validate` shows each connection's effective mode.
+
 ## Project layout
 
 ```

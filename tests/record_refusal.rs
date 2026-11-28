@@ -302,3 +302,47 @@ fn validate_and_test_never_print_the_content_of_an_unparseable_file_reached_thro
     unlink(&link);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// database connection settings: `record` runs the full preparation before it connects; mock `frogs test` never does
+// ---------------------------------------------------------------------------------------------------------------
+
+const UNSET_PASSWORD_VARIABLE: &str = "FROGS_TEST_RECORD_PW_NEVER_SET_6613";
+
+fn with_connection(root: &std::path::Path, connection: &str) {
+    std::fs::write(root.join("api/config/connections.json"), format!(r#"{{ "db": {connection} }}"#)).unwrap();
+}
+
+#[test]
+fn recording_with_an_unset_password_env_exits_1_naming_the_variable_before_connecting() {
+    let root = project("{}");
+    with_connection(
+        &root,
+        &format!(r#"{{ "driver": "postgres", "host": "frogs-test-db.invalid", "database": "d", "passwordEnv": "{UNSET_PASSWORD_VARIABLE}" }}"#),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_frogs"))
+        .args(["test", "record", "/things", "get"])
+        .env_remove(UNSET_PASSWORD_VARIABLE)
+        .current_dir(&root)
+        .output()
+        .expect("the frogs binary should run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr was: {stderr}");
+    assert!(stderr.contains(UNSET_PASSWORD_VARIABLE), "stderr was: {stderr}");
+    assert!(!stderr.contains("frogs-test-db.invalid"), "no host in the refusal line: {stderr}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recording_with_a_refused_tls_combination_exits_1_before_connecting() {
+    let root = project("{}");
+    with_connection(
+        &root,
+        r#"{ "driver": "postgres", "host": "frogs-test-db.invalid", "database": "d", "tls": { "mode": "verify-ca" } }"#,
+    );
+    let out = record(&root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr was: {stderr}");
+    assert!(stderr.contains("verify-ca"), "stderr was: {stderr}");
+    let _ = std::fs::remove_dir_all(&root);
+}

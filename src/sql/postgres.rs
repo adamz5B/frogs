@@ -1,27 +1,86 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{Column, Row, TypeInfo};
 
+use super::settings::{DbTlsMode, NetworkSettings, Redactor};
 use super::{SqlDriver, SqlError, SqlRow, SqlValue};
-use crate::config::ConnectionConfig;
 
 #[derive(Debug)]
 pub struct PostgresDriver {
     pool: sqlx::PgPool,
+    redactor: Redactor,
 }
 
 impl PostgresDriver {
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, SqlError> {
-        let url = build_connection_url(config)?;
+    pub(crate) async fn connect(settings: &NetworkSettings) -> Result<Self, SqlError> {
+        let redactor = Redactor::new(&settings.password);
+        if settings.tls.ca_path_as_written.is_some() && settings.tls.ca_pem.is_none() {
+            return Err(SqlError::Misconfigured("tls.caPath was not read (internal error)".to_string()));
+        }
+        let options = connection_options(settings);
+        let expected = expected_ssl_mode(settings);
+        let actual = pg_ssl_mode_name(options.get_ssl_mode());
+        if actual != expected {
+            return Err(SqlError::Misconfigured(format!(
+                "the Postgres client would use sslmode '{actual}' but frogs resolved '{expected}'; refusing to connect"
+            )));
+        }
         let pool = PgPoolOptions::new()
             .max_connections(super::DEFAULT_POOL_MAX_CONNECTIONS)
             .acquire_timeout(std::time::Duration::from_secs(super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS))
-            .connect(&url)
+            .connect_with(options)
             .await
-            .map_err(|e| SqlError::ConnectionFailed(e.to_string()))?;
-        Ok(Self { pool })
+            .map_err(|e| SqlError::ConnectionFailed(redactor.text(&e)))?;
+        Ok(Self { pool, redactor })
+    }
+}
+
+/// Never goes through a URL string, so any byte sequence in the user, password or database name arrives unchanged.
+/// `new_without_pgpass` keeps `~/.pgpass` out, but sqlx still reads the `PG*` environment variables; the ones that
+/// matter are judged in `settings::resolve_network_settings`.
+pub(crate) fn connection_options(settings: &NetworkSettings) -> PgConnectOptions {
+    let mut options = PgConnectOptions::new_without_pgpass()
+        .host(&settings.host)
+        .port(settings.port)
+        .username(&settings.user);
+    if let Some(database) = &settings.database {
+        options = options.database(database);
+    }
+    if settings.password_explicit {
+        options = options.password(&settings.password);
+    }
+    if settings.tls.explicit {
+        options = options.ssl_mode(match settings.tls.mode {
+            DbTlsMode::Disable => PgSslMode::Disable,
+            DbTlsMode::Prefer => PgSslMode::Prefer,
+            DbTlsMode::Require => PgSslMode::Require,
+            DbTlsMode::VerifyFull => PgSslMode::VerifyFull,
+        });
+        if let Some(pem) = &settings.tls.ca_pem {
+            options = options.ssl_root_cert_from_pem(pem.clone());
+        }
+    }
+    options
+}
+
+fn expected_ssl_mode(settings: &NetworkSettings) -> &'static str {
+    if settings.tls.explicit {
+        settings.tls.mode.as_str()
+    } else {
+        settings.pg_env.as_ref().map_or("prefer", |view| view.reported_mode())
+    }
+}
+
+pub(crate) fn pg_ssl_mode_name(mode: PgSslMode) -> &'static str {
+    match mode {
+        PgSslMode::Disable => "disable",
+        PgSslMode::Allow => "allow",
+        PgSslMode::Prefer => "prefer",
+        PgSslMode::Require => "require",
+        PgSslMode::VerifyCa => "verify-ca",
+        PgSslMode::VerifyFull => "verify-full",
     }
 }
 
@@ -44,7 +103,7 @@ impl SqlDriver for PostgresDriver {
             };
         }
 
-        let rows = query.fetch_all(&self.pool).await.map_err(classify_query_error)?;
+        let rows = query.fetch_all(&self.pool).await.map_err(|e| classify_query_error(e, &self.redactor))?;
 
         rows.iter().map(convert_row).collect()
     }
@@ -55,13 +114,13 @@ impl SqlDriver for PostgresDriver {
 /// not-null/check constraint violation becomes `SqlError::ConstraintViolation`
 /// (classifies to `datasource.sql.constraint_violation`) instead of the
 /// generic `QueryFailed` every other query error still falls back to.
-fn classify_query_error(e: sqlx::Error) -> SqlError {
+fn classify_query_error(e: sqlx::Error, redactor: &Redactor) -> SqlError {
     use sqlx::error::ErrorKind;
     match e.as_database_error().map(|db| db.kind()) {
         Some(ErrorKind::UniqueViolation | ErrorKind::ForeignKeyViolation | ErrorKind::NotNullViolation | ErrorKind::CheckViolation) => {
-            SqlError::ConstraintViolation(e.to_string())
+            SqlError::ConstraintViolation(redactor.text(&e))
         }
-        _ => SqlError::QueryFailed(e.to_string()),
+        _ => SqlError::QueryFailed(redactor.text(&e)),
     }
 }
 
@@ -98,21 +157,6 @@ fn bind_array<'q>(
     }
     let json_text = serde_json::Value::Array(items.iter().map(super::sql_value_to_json).collect()).to_string();
     query.bind(json_text)
-}
-
-fn build_connection_url(config: &ConnectionConfig) -> Result<String, SqlError> {
-    let get_str = |key: &str| -> Option<String> { config.settings.get(key).and_then(|v| v.as_str()).map(str::to_string) };
-
-    let host = get_str("host").unwrap_or_else(|| "localhost".to_string());
-    let port = config.settings.get("port").and_then(serde_json::Value::as_u64).unwrap_or(5432);
-    let database = get_str("database").ok_or_else(|| SqlError::ConnectionFailed("missing 'database' in connection settings".into()))?;
-    let user = get_str("user").unwrap_or_else(|| "postgres".to_string());
-    let password = match get_str("passwordEnv") {
-        Some(env_name) => std::env::var(&env_name).unwrap_or_default(),
-        None => String::new(),
-    };
-
-    Ok(format!("postgres://{user}:{password}@{host}:{port}/{database}"))
 }
 
 /// Rewrites `:name` placeholders (as authored in `datasources/sql/*.sql`
@@ -279,63 +323,85 @@ mod tests {
         assert!(order.is_empty());
     }
 
-    fn config_with(settings: &[(&str, serde_json::Value)]) -> ConnectionConfig {
-        ConnectionConfig {
+    fn settings_with(overrides: &[(&str, serde_json::Value)], lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>) -> Result<NetworkSettings, Vec<String>> {
+        let conn = crate::config::ConnectionConfig {
             driver: "postgres".to_string(),
-            settings: settings.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        }
+            settings: overrides.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        };
+        super::super::settings::resolve_network_settings("t", &conn, std::path::Path::new(""), super::super::settings::CheckScope::Full, lookup).map(|r| r.settings)
+    }
+
+    fn no_env(_: &str) -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotPresent)
     }
 
     #[test]
-    fn missing_database_is_a_clear_connection_error() {
-        let config = config_with(&[]);
-        let err = build_connection_url(&config).expect_err("missing 'database' must fail, not build a broken URL");
-        assert!(matches!(err, SqlError::ConnectionFailed(_)));
-        assert!(err.to_string().contains("database"));
+    fn missing_database_is_a_clear_misconfiguration() {
+        let problems = settings_with(&[], &no_env).expect_err("missing 'database' must be refused");
+        assert!(problems.iter().any(|p| p.contains("database")));
     }
 
     #[test]
     fn defaults_host_port_and_user_when_not_configured() {
-        let config = config_with(&[("database", serde_json::json!("vehicles"))]);
-        let url = build_connection_url(&config).unwrap();
-        assert_eq!(url, "postgres://postgres:@localhost:5432/vehicles");
+        let settings = settings_with(&[("database", serde_json::json!("vehicles"))], &no_env).unwrap();
+        let options = connection_options(&settings);
+        assert_eq!(options.get_host(), "localhost");
+        assert_eq!(options.get_port(), 5432);
+        assert_eq!(options.get_username(), "postgres");
+        assert_eq!(options.get_database(), Some("vehicles"));
     }
 
     #[test]
     fn uses_explicit_host_port_user_and_database() {
-        let config = config_with(&[
-            ("host", serde_json::json!("db.internal")),
-            ("port", serde_json::json!(6543)),
-            ("user", serde_json::json!("app")),
-            ("database", serde_json::json!("vehicles")),
-        ]);
-        let url = build_connection_url(&config).unwrap();
-        assert_eq!(url, "postgres://app:@db.internal:6543/vehicles");
+        let settings = settings_with(
+            &[
+                ("host", serde_json::json!("db.internal")),
+                ("port", serde_json::json!(6543)),
+                ("user", serde_json::json!("app")),
+                ("database", serde_json::json!("vehicles")),
+            ],
+            &no_env,
+        )
+        .unwrap();
+        let options = connection_options(&settings);
+        assert_eq!(options.get_host(), "db.internal");
+        assert_eq!(options.get_port(), 6543);
+        assert_eq!(options.get_username(), "app");
+        assert_eq!(options.get_database(), Some("vehicles"));
     }
 
     #[test]
     fn resolves_the_password_from_the_named_env_var() {
-        // SAFETY: this test doesn't run concurrently with anything else
-        // that reads/writes this specific env var.
-        unsafe {
-            std::env::set_var("FROGS_TEST_PG_PASSWORD", "s3cret");
-        }
-        let config = config_with(&[
-            ("database", serde_json::json!("vehicles")),
-            ("passwordEnv", serde_json::json!("FROGS_TEST_PG_PASSWORD")),
-        ]);
-        let url = build_connection_url(&config).unwrap();
-        assert_eq!(url, "postgres://postgres:s3cret@localhost:5432/vehicles");
+        let lookup = |name: &str| {
+            if name == "FROGS_TEST_PG_PASSWORD" {
+                Ok("s3cret".to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        };
+        let settings = settings_with(
+            &[
+                ("database", serde_json::json!("vehicles")),
+                ("passwordEnv", serde_json::json!("FROGS_TEST_PG_PASSWORD")),
+            ],
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(settings.password, "s3cret");
+        assert!(settings.password_explicit);
     }
 
     #[test]
-    fn an_unset_password_env_var_falls_back_to_an_empty_password_not_an_error() {
-        let config = config_with(&[
-            ("database", serde_json::json!("vehicles")),
-            ("passwordEnv", serde_json::json!("FROGS_TEST_PG_PASSWORD_DEFINITELY_UNSET")),
-        ]);
-        let url = build_connection_url(&config).unwrap();
-        assert_eq!(url, "postgres://postgres:@localhost:5432/vehicles");
+    fn an_unset_password_env_var_is_a_misconfiguration_naming_the_variable() {
+        let problems = settings_with(
+            &[
+                ("database", serde_json::json!("vehicles")),
+                ("passwordEnv", serde_json::json!("FROGS_TEST_PG_PASSWORD_DEFINITELY_UNSET")),
+            ],
+            &no_env,
+        )
+        .expect_err("an unset passwordEnv must be refused");
+        assert!(problems.iter().any(|p| p.contains("FROGS_TEST_PG_PASSWORD_DEFINITELY_UNSET")));
     }
 
     /// Real round-trip test against a live Postgres instance — not run by
@@ -356,7 +422,10 @@ mod tests {
     async fn queries_a_real_postgres_instance() {
         let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
         let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
-        let driver = PostgresDriver { pool };
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
 
         sqlx::query("DROP TABLE IF EXISTS frogs_smoke_test").execute(&driver.pool).await.unwrap();
         sqlx::query("CREATE TABLE frogs_smoke_test (vin TEXT, year INT4)")
@@ -392,7 +461,10 @@ mod tests {
     async fn an_array_parameter_binds_as_a_real_postgres_array() {
         let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
         let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
-        let driver = PostgresDriver { pool };
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
 
         let mut params = HashMap::new();
         params.insert("ids".to_string(), SqlValue::Array(vec![SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(3)]));
@@ -416,7 +488,10 @@ mod tests {
     async fn a_mixed_type_array_parameter_falls_back_to_json_text() {
         let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
         let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
-        let driver = PostgresDriver { pool };
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
 
         let mut params = HashMap::new();
         params.insert("mixed".to_string(), SqlValue::Array(vec![SqlValue::Int(1), SqlValue::Text("two".to_string())]));
@@ -437,7 +512,10 @@ mod tests {
     async fn a_unique_constraint_violation_classifies_distinctly() {
         let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
         let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
-        let driver = PostgresDriver { pool };
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
 
         sqlx::query("DROP TABLE IF EXISTS frogs_constraint_test").execute(&driver.pool).await.unwrap();
         sqlx::query("CREATE TABLE frogs_constraint_test (vin TEXT UNIQUE)")
@@ -478,7 +556,10 @@ mod tests {
     async fn a_timed_out_query_does_not_poison_the_shared_connection_pool() {
         let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
         let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
-        let driver = PostgresDriver { pool };
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
 
         let empty_params = HashMap::new();
         let slow_query = driver.query("SELECT pg_sleep(2)", &empty_params);

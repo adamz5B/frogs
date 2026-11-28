@@ -34,6 +34,16 @@ pub fn run(
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+    if root.join(crate::project::MANIFEST_FILE).is_file()
+        && let Ok(config) = crate::config::Config::load(&crate::project::api_base(&root))
+        && config.connections.values().any(|c| crate::sql::settings::is_network_driver(&c.driver))
+    {
+        println!(
+            "note: connection checks that depend on the service's own environment were skipped (passwordEnv variables, PG* environment variables, \
+             tls.caPath files); they run when the service starts, and a failure there stops the service with exit code 78 — run `frogs validate` \
+             as the service account to check them now"
+        );
+    }
 
     #[cfg(windows)]
     {

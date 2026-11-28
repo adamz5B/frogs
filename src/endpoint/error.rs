@@ -55,7 +55,7 @@ impl SourceErrorCause {
     /// `unexpected.error` rather than inventing a code for them.
     pub fn code(&self) -> &str {
         match self {
-            SourceErrorCause::Sql(SqlError::ConnectionFailed(_)) => "datasource.sql.connection_failed",
+            SourceErrorCause::Sql(SqlError::ConnectionFailed(_) | SqlError::Misconfigured(_)) => "datasource.sql.connection_failed",
             SourceErrorCause::Sql(SqlError::QueryFailed(_)) => "datasource.sql.query_failed",
             SourceErrorCause::Sql(SqlError::ConstraintViolation(_)) => "datasource.sql.constraint_violation",
             SourceErrorCause::NotFound => "datasource.sql.not_found",

@@ -804,7 +804,18 @@ pub async fn record(cwd: &Path, path: &str, method: &str) -> io::Result<()> {
         std::process::exit(1);
     }
 
-    let drivers = match crate::sql::connect_all(&config.connections).await {
+    let prepared = match crate::sql::prepare_connections(&config.connections, &api_root, crate::sql::CheckScope::Full) {
+        Ok(prepared) => prepared,
+        Err(failures) => {
+            let _ = crate::sql::settings::refusal_error(&failures);
+            std::process::exit(1);
+        }
+    };
+    for warning in &prepared.warnings {
+        tracing::warn!("{warning}");
+    }
+
+    let drivers = match crate::sql::connect_all(&config.connections, &prepared).await {
         Ok(drivers) => drivers,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1716,7 +1727,9 @@ mod tests {
         // otherwise "built without connecting" would be a hollow claim.
         let config = Config::load_or_exit(&crate::project::api_base(&project.root));
         assert!(
-            crate::sql::connect_all(&config.connections).await.is_err(),
+            crate::sql::connect_all(&config.connections, &crate::sql::PreparedConnections::default())
+                .await
+                .is_err(),
             "the fixture's sqlite path is inside a nonexistent directory and must be unopenable"
         );
 
@@ -2852,3 +2865,6 @@ mod mcp_tests;
 
 #[cfg(test)]
 mod body_tests;
+
+#[cfg(test)]
+mod db_settings_tests;

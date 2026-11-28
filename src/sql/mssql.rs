@@ -5,13 +5,14 @@ use deadpool::managed;
 use tiberius::ColumnType;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use super::settings::{DbTls, DbTlsMode, NetworkSettings, Redactor};
 use super::{SqlDriver, SqlError, SqlRow, SqlValue, sql_value_to_json};
-use crate::config::ConnectionConfig;
 
 type MssqlClient = tiberius::Client<Compat<tokio::net::TcpStream>>;
 
 pub struct MssqlDriver {
     pool: managed::Pool<MssqlManager>,
+    redactor: Redactor,
 }
 
 /// Hand-written rather than `#[derive(Debug)]`: the pool's `MssqlManager`
@@ -64,73 +65,86 @@ impl managed::Manager for MssqlManager {
     }
 }
 
-/// Pure connection settings pulled out of `connections.json`, kept separate
-/// from `tiberius::Config` itself (unlike `postgres`/`mysql`'s own
-/// URL-string equivalent) so `build_connection_settings` is unit-testable
-/// without constructing a real `MssqlManager`/`Pool` — `tiberius::Config` is
-/// field-based, not URL-based, and exposes no getters to assert against.
-struct MssqlConnectionSettings {
-    host: String,
-    port: u16,
-    database: String,
-    user: String,
-    password: String,
-}
-
-/// Same shape/semantics as `postgres::build_connection_url`/
-/// `mysql::build_connection_url` — `host`/`port`/`user`/`passwordEnv` all
-/// default the same way — with one deliberate difference: a missing
-/// `database` is NOT a hard error here. SQL Server itself defaults
-/// an unset database to `"master"`, which is a perfectly usable target for
-/// e.g. `frogs validate`'s connectivity check; forcing every project to name
-/// one up front the way Postgres/MySQL do buys nothing extra, since `master`
-/// always exists on a real SQL Server instance.
-fn build_connection_settings(config: &ConnectionConfig) -> Result<MssqlConnectionSettings, SqlError> {
-    let get_str = |key: &str| -> Option<String> { config.settings.get(key).and_then(|v| v.as_str()).map(str::to_string) };
-
-    let host = get_str("host").unwrap_or_else(|| "localhost".to_string());
-    let port = config.settings.get("port").and_then(serde_json::Value::as_u64).unwrap_or(1433) as u16;
-    let database = get_str("database").unwrap_or_else(|| "master".to_string());
-    // SQL Server's conventional admin login — unlike Postgres's "postgres" or
-    // MySQL/MariaDB's "root" (see each driver's own `build_connection_url`).
-    let user = get_str("user").unwrap_or_else(|| "sa".to_string());
-    let password = match get_str("passwordEnv") {
-        Some(env_name) => std::env::var(&env_name).unwrap_or_default(),
-        None => String::new(),
-    };
-
-    Ok(MssqlConnectionSettings {
-        host,
-        port,
-        database,
-        user,
-        password,
-    })
-}
-
 impl MssqlDriver {
-    /// `.trust_cert()` is called unconditionally: SQL Server requires an
-    /// encrypted connection by default, and most dev/self-signed instances
-    /// (including the CI service container this driver is tested against)
-    /// have no real CA chain a client could validate against. This trades
-    /// away certificate *authentication* while keeping the transport itself
-    /// encrypted — the same trade-off Postgres's/MySQL's own default TLS
-    /// posture in this project already makes (see `postgres`'s/`mysql`'s
-    /// `tls-rustls` sqlx feature: encrypted-in-transit, not CA-verified by
-    /// default), not a new or weaker one introduced specifically for MSSQL.
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, SqlError> {
-        let settings = build_connection_settings(config)?;
+    /// Transport security comes from `tls_plan`: with no `tls` object the connection is encrypted but the server
+    /// certificate is not validated (most dev and self-signed instances have no chain a client could check), exactly
+    /// as before. Only `verify-full` validates the certificate, against the operating system's trust store plus the
+    /// optional `caPath`.
+    pub(crate) async fn connect(settings: &NetworkSettings) -> Result<Self, SqlError> {
+        let redactor = Redactor::new(&settings.password);
+        if settings.tls.ca_path_as_written.is_some() && settings.tls.ca_pem.is_none() {
+            return Err(SqlError::Misconfigured("tls.caPath was not read (internal error)".to_string()));
+        }
         let mut config = tiberius::Config::new();
         config.host(&settings.host);
         config.port(settings.port);
-        config.database(&settings.database);
+        if let Some(database) = &settings.database {
+            config.database(database);
+        }
         config.authentication(tiberius::AuthMethod::sql_server(&settings.user, &settings.password));
-        config.trust_cert();
+        apply_tls(&mut config, &tls_plan(&settings.tls));
         let pool = managed::Pool::builder(MssqlManager { config })
             .max_size(super::DEFAULT_POOL_MAX_CONNECTIONS as usize)
             .build()
-            .map_err(|e| SqlError::ConnectionFailed(e.to_string()))?;
-        Ok(Self { pool })
+            .map_err(|e| SqlError::ConnectionFailed(redactor.text(&e)))?;
+        Ok(Self { pool, redactor })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanEncryption {
+    NotSupported,
+    Required,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanTrust {
+    /// Plain TCP: nothing to trust.
+    NotApplicable,
+    /// Encrypted, certificate not validated.
+    BypassValidation,
+    /// Validated against the OS store, plus this bundle when given.
+    Verify { ca_bundle: Option<Vec<u8>> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MssqlTlsPlan {
+    pub encryption: PlanEncryption,
+    pub trust: PlanTrust,
+}
+
+/// Pure, so `trust_cert` and a CA bundle can never both be applied: tiberius panics if they are. `prefer` is the
+/// same as `require` (SQL Server has no opportunistic mode here).
+pub(crate) fn tls_plan(tls: &DbTls) -> MssqlTlsPlan {
+    match tls.mode {
+        DbTlsMode::Disable => MssqlTlsPlan {
+            encryption: PlanEncryption::NotSupported,
+            trust: PlanTrust::NotApplicable,
+        },
+        DbTlsMode::Prefer | DbTlsMode::Require => MssqlTlsPlan {
+            encryption: PlanEncryption::Required,
+            trust: PlanTrust::BypassValidation,
+        },
+        DbTlsMode::VerifyFull => MssqlTlsPlan {
+            encryption: PlanEncryption::Required,
+            trust: PlanTrust::Verify { ca_bundle: tls.ca_pem.clone() },
+        },
+    }
+}
+
+fn apply_tls(config: &mut tiberius::Config, plan: &MssqlTlsPlan) {
+    config.encryption(match plan.encryption {
+        PlanEncryption::NotSupported => tiberius::EncryptionLevel::NotSupported,
+        PlanEncryption::Required => tiberius::EncryptionLevel::Required,
+    });
+    match &plan.trust {
+        PlanTrust::NotApplicable => {}
+        PlanTrust::BypassValidation => config.trust_cert(),
+        PlanTrust::Verify { ca_bundle } => {
+            if let Some(bundle) = ca_bundle {
+                config.trust_cert_ca_bundle(bundle.clone());
+            }
+        }
     }
 }
 
@@ -139,7 +153,7 @@ impl SqlDriver for MssqlDriver {
     async fn query(&self, script: &str, params: &HashMap<String, SqlValue>) -> Result<Vec<SqlRow>, SqlError> {
         let (translated, param_order) = translate_named_params(script);
 
-        let mut client = self.pool.get().await.map_err(|e| SqlError::ConnectionFailed(e.to_string()))?;
+        let mut client = self.pool.get().await.map_err(|e| SqlError::ConnectionFailed(self.redactor.text(&e)))?;
 
         let mut query = tiberius::Query::new(translated);
         for name in &param_order {
@@ -161,12 +175,23 @@ impl SqlDriver for MssqlDriver {
         let rows = query
             .query(&mut client)
             .await
-            .map_err(classify_query_error)?
+            .map_err(|e| classify_query_error(e, &self.redactor))?
             .into_first_result()
             .await
-            .map_err(classify_query_error)?;
+            .map_err(|e| classify_query_error(e, &self.redactor))?;
 
         rows.iter().map(convert_row).collect()
+    }
+
+    async fn probe(&self) -> Result<(), SqlError> {
+        match tokio::time::timeout(std::time::Duration::from_secs(super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS), self.pool.get()).await {
+            Ok(Ok(_client)) => Ok(()),
+            Ok(Err(e)) => Err(SqlError::ConnectionFailed(self.redactor.text(&e))),
+            Err(_) => Err(SqlError::ConnectionFailed(format!(
+                "no connection within {} seconds",
+                super::DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS
+            ))),
+        }
     }
 }
 
@@ -179,10 +204,10 @@ impl SqlDriver for MssqlDriver {
 /// index violation, `547` for a foreign-key-or-check-constraint violation,
 /// `515` for a NOT NULL violation — the closest MSSQL equivalent to sqlx's
 /// portable `ErrorKind::{UniqueViolation, ForeignKeyViolation, NotNullViolation, CheckViolation}`.
-fn classify_query_error(e: tiberius::error::Error) -> SqlError {
+fn classify_query_error(e: tiberius::error::Error, redactor: &Redactor) -> SqlError {
     match e.code() {
-        Some(2627) | Some(2601) | Some(547) | Some(515) => SqlError::ConstraintViolation(e.to_string()),
-        _ => SqlError::QueryFailed(e.to_string()),
+        Some(2627) | Some(2601) | Some(547) | Some(515) => SqlError::ConstraintViolation(redactor.text(&e)),
+        _ => SqlError::QueryFailed(redactor.text(&e)),
     }
 }
 
@@ -273,6 +298,7 @@ fn convert_row(row: &tiberius::Row) -> Result<SqlRow, SqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConnectionConfig;
 
     #[test]
     fn translates_a_single_named_param() {
@@ -386,24 +412,27 @@ mod tests {
         assert_eq!(order, vec!["text", "a"]);
     }
 
-    fn config_with(settings: &[(&str, serde_json::Value)]) -> ConnectionConfig {
-        ConnectionConfig {
+    fn settings_with(overrides: &[(&str, serde_json::Value)], lookup: &dyn Fn(&str) -> Result<String, std::env::VarError>) -> Result<NetworkSettings, Vec<String>> {
+        let conn = ConnectionConfig {
             driver: "mssql".to_string(),
-            settings: settings.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        }
+            settings: overrides.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        };
+        super::super::settings::resolve_network_settings("t", &conn, std::path::Path::new(""), super::super::settings::CheckScope::Full, lookup).map(|r| r.settings)
+    }
+
+    fn no_env(_: &str) -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotPresent)
     }
 
     #[test]
     fn a_missing_database_defaults_to_master_rather_than_erroring() {
-        let config = config_with(&[]);
-        let settings = build_connection_settings(&config).expect("a missing database must not be a hard error, unlike postgres/mysql");
-        assert_eq!(settings.database, "master");
+        let settings = settings_with(&[], &no_env).expect("a missing database must not be a hard error, unlike postgres/mysql");
+        assert_eq!(settings.database.as_deref(), Some("master"));
     }
 
     #[test]
     fn defaults_host_port_and_user_when_not_configured() {
-        let config = config_with(&[]);
-        let settings = build_connection_settings(&config).unwrap();
+        let settings = settings_with(&[], &no_env).unwrap();
         assert_eq!(settings.host, "localhost");
         assert_eq!(settings.port, 1433);
         assert_eq!(settings.user, "sa");
@@ -412,48 +441,51 @@ mod tests {
 
     #[test]
     fn uses_explicit_host_port_user_and_database() {
-        let config = config_with(&[
-            ("host", serde_json::json!("db.internal")),
-            ("port", serde_json::json!(1434)),
-            ("user", serde_json::json!("app")),
-            ("database", serde_json::json!("vehicles")),
-        ]);
-        let settings = build_connection_settings(&config).unwrap();
+        let settings = settings_with(
+            &[
+                ("host", serde_json::json!("db.internal")),
+                ("port", serde_json::json!(1434)),
+                ("user", serde_json::json!("app")),
+                ("database", serde_json::json!("vehicles")),
+            ],
+            &no_env,
+        )
+        .unwrap();
         assert_eq!(settings.host, "db.internal");
         assert_eq!(settings.port, 1434);
         assert_eq!(settings.user, "app");
-        assert_eq!(settings.database, "vehicles");
+        assert_eq!(settings.database.as_deref(), Some("vehicles"));
     }
 
     #[test]
     fn resolves_the_password_from_the_named_env_var() {
-        // SAFETY: this test doesn't run concurrently with anything else
-        // that reads/writes this specific env var.
-        unsafe {
-            std::env::set_var("FROGS_TEST_MSSQL_PASSWORD", "s3cret");
-        }
-        let config = config_with(&[("passwordEnv", serde_json::json!("FROGS_TEST_MSSQL_PASSWORD"))]);
-        let settings = build_connection_settings(&config).unwrap();
+        let lookup = |name: &str| {
+            if name == "FROGS_TEST_MSSQL_PASSWORD" {
+                Ok("s3cret".to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        };
+        let settings = settings_with(&[("passwordEnv", serde_json::json!("FROGS_TEST_MSSQL_PASSWORD"))], &lookup).unwrap();
         assert_eq!(settings.password, "s3cret");
     }
 
     #[test]
-    fn an_unset_password_env_var_falls_back_to_an_empty_password_not_an_error() {
-        let config = config_with(&[("passwordEnv", serde_json::json!("FROGS_TEST_MSSQL_PASSWORD_DEFINITELY_UNSET"))]);
-        let settings = build_connection_settings(&config).unwrap();
-        assert_eq!(settings.password, "");
+    fn an_unset_password_env_var_is_a_misconfiguration_naming_the_variable() {
+        let problems = settings_with(&[("passwordEnv", serde_json::json!("FROGS_TEST_MSSQL_PASSWORD_DEFINITELY_UNSET"))], &no_env)
+            .expect_err("an unset passwordEnv must be refused");
+        assert!(problems.iter().any(|p| p.contains("FROGS_TEST_MSSQL_PASSWORD_DEFINITELY_UNSET")));
     }
 
-    /// Builds a `ConnectionConfig` from discrete `MSSQL_TEST_*` env vars
+    /// Builds the driver's settings from discrete `MSSQL_TEST_*` env vars
     /// rather than one connection-string env var (unlike Postgres's/MySQL's
     /// own `DATABASE_URL_TEST`/`DATABASE_URL_TEST_MYSQL`) — `tiberius::Config`
     /// is field-based, not URL-based, so there's no single
     /// connection-string shape to hand it in the first place. Only the
     /// password is required to be set explicitly; every other field defaults
-    /// the same way a real `connections.json` entry would (see
-    /// `build_connection_settings`'s own defaults), so a bare `MSSQL_TEST_PASSWORD=...`
+    /// the same way a real `connections.json` entry would, so a bare `MSSQL_TEST_PASSWORD=...`
     /// against a local default-instance SQL Server is enough to run these.
-    fn config_from_env() -> ConnectionConfig {
+    fn config_from_env() -> NetworkSettings {
         const PASSWORD_ENV: &str = "MSSQL_TEST_PASSWORD";
         std::env::var(PASSWORD_ENV)
             .expect("set MSSQL_TEST_PASSWORD (and optionally MSSQL_TEST_HOST/MSSQL_TEST_PORT/MSSQL_TEST_DATABASE/MSSQL_TEST_USER) to a reachable SQL Server instance to run this test");
@@ -462,13 +494,20 @@ mod tests {
         let database = std::env::var("MSSQL_TEST_DATABASE").unwrap_or_else(|_| "master".to_string());
         let user = std::env::var("MSSQL_TEST_USER").unwrap_or_else(|_| "sa".to_string());
 
-        config_with(&[
-            ("host", serde_json::json!(host)),
-            ("port", serde_json::json!(port)),
-            ("database", serde_json::json!(database)),
-            ("user", serde_json::json!(user)),
-            ("passwordEnv", serde_json::json!(PASSWORD_ENV)),
-        ])
+        let conn = ConnectionConfig {
+            driver: "mssql".to_string(),
+            settings: [
+                ("host", serde_json::json!(host)),
+                ("port", serde_json::json!(port)),
+                ("database", serde_json::json!(database)),
+                ("user", serde_json::json!(user)),
+                ("passwordEnv", serde_json::json!(PASSWORD_ENV)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        };
+        super::super::settings::network_settings_for_test(&conn, &super::super::settings::process_env)
     }
 
     /// Real round-trip test against a live SQL Server instance — not run by
@@ -488,8 +527,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn queries_a_real_mssql_instance() {
-        let config = config_from_env();
-        let driver = MssqlDriver::connect(&config).await.expect("failed to connect");
+        let settings = config_from_env();
+        let driver = MssqlDriver::connect(&settings).await.expect("failed to connect");
 
         driver.query("DROP TABLE IF EXISTS frogs_mssql_smoke_test", &HashMap::new()).await.unwrap();
         driver
@@ -525,8 +564,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_unique_constraint_violation_classifies_distinctly() {
-        let config = config_from_env();
-        let driver = MssqlDriver::connect(&config).await.expect("failed to connect");
+        let settings = config_from_env();
+        let driver = MssqlDriver::connect(&settings).await.expect("failed to connect");
 
         driver.query("DROP TABLE IF EXISTS frogs_mssql_constraint_test", &HashMap::new()).await.unwrap();
         driver

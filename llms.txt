@@ -396,6 +396,30 @@ Reference it from an HTTP source's `url`/`body` as `{{services.pricing}}`
 instead of a hardcoded base URL — resolved through the same `{{name}}`
 templating every other value uses.
 
+## `config/connections.json`
+
+```json
+{
+  "vehicles_db": {
+    "driver": "postgres", "host": "db.internal", "port": 5432,
+    "database": "vehicles", "user": "app",
+    "passwordEnv": "VEHICLES_DB_PASSWORD",
+    "tls": { "mode": "verify-full", "caPath": "certs/db-ca.pem" }
+  }
+}
+```
+- Passwords come only from the env var named by `passwordEnv` (a literal `password` key is ignored, with a
+  warning). `passwordEnv` naming an unset variable refuses startup; set-but-empty is accepted. No URL strings are
+  used, so special characters in passwords/users/database names are safe.
+- `port` must be an integer 1..=65535; `host`/`user`/`database`/`serviceName`/`passwordEnv` must be non-empty
+  strings; `host` is a name or IP literal (no `host:port`). Violations refuse startup (exit 78 under a service).
+- `tls` (postgres|mysql|mssql|oracle only; strict: only `mode`, `caPath`): `mode` is `disable|prefer|require|
+  verify-full` (`verify-ca` is refused). `caPath` (relative to `api/`, only with `verify-full`) adds a trusted CA
+  (Oracle: replaces the roots). Absent `tls` keeps per-driver behaviour: postgres/mysql `prefer`, mssql encrypted
+  but unverified, oracle plaintext; non-loopback hosts get a warning, and the default becomes `verify-full` in
+  v0.2.0. Oracle supports only `disable` or `verify-full`. Postgres also honours `PGSSLMODE` when `tls` is absent.
+- `frogs validate` shows each connection's effective TLS mode.
+
 ## `config/server.json` — full reference
 
 ```json
