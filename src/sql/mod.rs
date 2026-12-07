@@ -8,9 +8,11 @@ pub mod oracle;
 pub mod postgres;
 // Always compiled in — SQLite is a base feature, not optional. See
 // Cargo.toml's `[features]` block.
+pub(crate) mod scan;
 pub(crate) mod settings;
 pub mod sqlite;
 
+pub use scan::Dialect;
 pub(crate) use settings::{CheckScope, PreparedConnections, prepare_connections};
 
 use std::collections::HashMap;
@@ -128,7 +130,7 @@ pub fn json_value_to_sql_value(value: &Value) -> SqlValue {
 /// operator to skip whole (Postgres/SQLite/MySQL/Oracle) or just two colons
 /// whose *second* one starts a real placeholder (MSSQL, which has no `::`
 /// operator — `"::name"` really does translate to `":@P1"` binding `name`)
-/// is a per-driver decision each caller already makes in its own loop.
+/// is the dialect's decision, made by `scan` before it ever calls this.
 /// Folding it in here would silently drop MSSQL's placeholder count and
 /// shift every later `@PN` number, which on a dedup driver can bind a value
 /// to the wrong placeholder.
@@ -155,6 +157,19 @@ pub(crate) fn ascii_param_name_at(script: &str, start: usize) -> Option<(&str, u
     Some((&script[start..end], end))
 }
 
+/// Every distinct placeholder name in `script`, in order of first appearance.
+pub(crate) fn placeholder_names<'a>(script: &'a str, dialect: &Dialect) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for piece in scan::scan(script, dialect) {
+        if let scan::Piece::Param(name) = piece
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// Every distinct `:name` placeholder in `script` whose identifier is
 /// immediately followed by a non-ASCII byte — i.e. where
 /// `ascii_param_name_at` stopped early and the name it extracted is only a
@@ -164,29 +179,17 @@ pub(crate) fn ascii_param_name_at(script: &str, start: usize) -> Option<(&str, u
 /// common `(:x IS NULL OR col = :x)` nullable-filter idiom quietly widens a
 /// filter instead of failing — so this is reported rather than left silent.
 ///
-/// A `:` followed *directly* by a non-ASCII character (`-- :é`) is **not**
-/// reported: no identifier is extracted, nothing is bound, and the text
-/// passes through literally — flagging that would just be noise for prose in
-/// a comment. Driver-agnostic, so it may over-report a `::`-cast immediately
-/// followed by a non-ASCII identifier on a driver that skips `::` whole;
-/// over-reporting a warning is acceptable here, under-reporting is not.
-pub(crate) fn truncated_placeholder_names(script: &str) -> Vec<String> {
-    let bytes = script.as_bytes();
+/// A `:` followed *directly* by a non-ASCII character is **not** reported:
+/// no identifier is extracted, nothing is bound, and the text passes through
+/// literally. Neither is anything inside a literal or comment.
+pub(crate) fn truncated_placeholder_names(script: &str, dialect: &Dialect) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b':' {
-            i += 1;
-            continue;
-        }
-        match ascii_param_name_at(script, i + 1) {
-            Some((name, end)) => {
-                if bytes.get(end).is_some_and(|b| !b.is_ascii()) && !out.iter().any(|n| n == name) {
-                    out.push(name.to_string());
-                }
-                i = end;
-            }
-            None => i += 1,
+    for pair in scan::scan(script, dialect).windows(2) {
+        if let [scan::Piece::Param(name), scan::Piece::Verbatim(after)] = pair
+            && after.chars().next().is_some_and(|c| !c.is_ascii())
+            && !out.iter().any(|n| n == name)
+        {
+            out.push(name.to_string());
         }
     }
     out
@@ -258,6 +261,11 @@ pub trait SqlDriver: Send + Sync + std::fmt::Debug {
     /// by `try_connect_each`, never by `frogs run`.
     async fn probe(&self) -> Result<(), SqlError> {
         Ok(())
+    }
+
+    /// How this database tells code from literals and comments, for checks made on a script outside `query`.
+    fn dialect(&self) -> &'static Dialect {
+        &Dialect::STANDARD
     }
 }
 
@@ -514,7 +522,7 @@ mod tests {
 
     #[test]
     fn truncated_placeholder_names_extracts_the_ascii_prefix_before_a_non_ascii_byte() {
-        assert_eq!(truncated_placeholder_names("SELECT :idé"), vec!["id".to_string()]);
+        assert_eq!(truncated_placeholder_names("SELECT :idé", &Dialect::STANDARD), vec!["id".to_string()]);
     }
 
     #[test]
@@ -522,16 +530,16 @@ mod tests {
         // No identifier is extracted at all here (the char right after `:`
         // isn't ASCII-alphabetic/`_`), so there's nothing to call "truncated"
         // — this is prose in a comment, not a misnamed placeholder.
-        assert_eq!(truncated_placeholder_names("-- :é"), Vec::<String>::new());
+        assert_eq!(truncated_placeholder_names("-- :é", &Dialect::STANDARD), Vec::<String>::new());
     }
 
     #[test]
     fn truncated_placeholder_names_reports_nothing_for_an_all_ascii_script() {
-        assert_eq!(truncated_placeholder_names("WHERE a = :id"), Vec::<String>::new());
+        assert_eq!(truncated_placeholder_names("WHERE a = :id", &Dialect::STANDARD), Vec::<String>::new());
     }
 
     #[test]
     fn truncated_placeholder_names_dedupes_the_same_truncated_name_appearing_twice() {
-        assert_eq!(truncated_placeholder_names("SELECT :idé, :idé"), vec!["id".to_string()]);
+        assert_eq!(truncated_placeholder_names("SELECT :idé, :idé", &Dialect::STANDARD), vec!["id".to_string()]);
     }
 }

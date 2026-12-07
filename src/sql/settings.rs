@@ -92,6 +92,8 @@ pub(crate) struct PgEnvView {
     pub options: bool,
     pub app_name: bool,
     pub password: bool,
+    /// `PGHOSTADDR` holds an IP address, which sqlx dials in place of the configured `host`.
+    pub host_addr: bool,
 }
 
 impl PgEnvView {
@@ -110,6 +112,7 @@ pub(crate) fn pg_env_view(lookup: EnvLookup) -> PgEnvView {
         options: present("PGOPTIONS"),
         app_name: present("PGAPPNAME"),
         password: present("PGPASSWORD"),
+        host_addr: lookup("PGHOSTADDR").is_ok_and(|raw| raw.parse::<std::net::IpAddr>().is_ok()),
         ..PgEnvView::default()
     };
     match lookup("PGSSLMODE") {
@@ -669,6 +672,9 @@ pub(crate) fn resolve_network_settings(name: &str, conn: &ConnectionConfig, base
     let mut pg_env = None;
     if driver == "postgres" && scope != CheckScope::EnvIndependent {
         let view = pg_env_view(lookup);
+        if view.host_addr {
+            problem("PGHOSTADDR is set in the environment and would connect to that address instead of the configured host; unset it".to_string());
+        }
         if tls.explicit {
             if view.ssl_mode.is_some() || view.ssl_mode_invalid {
                 notes.push(format!("connection '{name}': PGSSLMODE is set but ignored because the connection has a tls block"));

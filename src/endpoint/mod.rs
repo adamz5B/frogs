@@ -158,6 +158,27 @@ pub(crate) fn reserved_stream_key_files(tree: &EndpointTree, mode: MethodCase) -
         .collect()
 }
 
+/// `(connection, script, declared parameter names)` for every SQL source in every endpoint file that parses. A file
+/// that doesn't is reported by `validate_endpoint_files`.
+pub(crate) fn sql_script_uses(tree: &EndpointTree, mode: MethodCase) -> Vec<(String, String, Vec<String>)> {
+    let mut uses = Vec::new();
+    for (_, _, file_path) in discover_endpoint_files(tree, mode) {
+        let Ok(contents) = std::fs::read_to_string(&file_path) else { continue };
+        let Ok(endpoint) = parse_endpoint_json(&contents, tree.is_via_link(&file_path)) else {
+            continue;
+        };
+        for source in endpoint.sources.into_values() {
+            if let SourceDef::Sql {
+                connection, script, parameters, ..
+            } = source
+            {
+                uses.push((connection, script, parameters.into_iter().map(|p| p.name).collect()));
+            }
+        }
+    }
+    uses
+}
+
 /// Parses an endpoint file's JSON. A file reached through a link may be
 /// arbitrary bytes from elsewhere on disk, so its failure is reported by
 /// position and category only — serde's own message can quote the content.

@@ -606,6 +606,11 @@ listed under `server.json`'s `host`. Safe path resolution is automatic (percent-
 
 ## Gotchas an agent should know about
 
+- **A `:name` in a SQL script is a parameter only in code.** String
+  literals, quoted identifiers and comments are left as written. Every
+  placeholder must appear in the `parameters` of a source or verifier that
+  uses the script, or it binds NULL (`frogs validate` reports it). On
+  Postgres, `arr[lo:hi]` still reads `:hi` as a parameter.
 - **Path/query parameters always bind as raw text to SQL, regardless of
   the OpenAPI parameter's declared `type`.** Comparing a text-bound value
   against a non-text column (`WHERE id = :id` where `id` is `integer`)

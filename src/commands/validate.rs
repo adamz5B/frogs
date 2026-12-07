@@ -1,10 +1,15 @@
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::commands::report::{CommandError, Lines, ReportLine};
 use crate::config::{ClientAuthMode, Config, CrlPolicy, TlsConfig, TlsMode};
+use crate::openapi::endpoint_tree::EndpointTree;
+use crate::openapi::method_token::MethodCase;
 use crate::project::{MANIFEST_FILE, api_base, require_project_root};
+use crate::security::VerifierDef;
 use crate::server::tls::{CRL_EXPIRY_WARNING_DAYS, CrlStatus, build_server_config, crl_freshness};
+use crate::sql::Dialect;
 
 /// What a dry run may touch beyond reading files. `check_connections` is whether SQL connections are really opened
 /// (which can create an absent SQLite database file).
@@ -424,9 +429,37 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
         out.with_file(path.display().to_string());
     }
 
-    for script_path in sql_script_files(&api_dir.join("datasources/sql")) {
+    report_sql_scripts(out, &config, &api_dir, &endpoint_tree, method_case);
+
+    Ok(())
+}
+
+/// The `sql` section: placeholders that would bind NULL without anyone noticing, either because the name is cut short
+/// by a non-ASCII character or because nothing that uses the script declares it.
+fn report_sql_scripts(out: &mut Lines, config: &Config, api_dir: &Path, endpoint_tree: &EndpointTree, method_case: MethodCase) {
+    let sql_root = api_dir.join("datasources/sql");
+    let verifier_uses = config.security.verifiers.values().filter_map(|verifier| match &verifier.def {
+        VerifierDef::Sql {
+            connection, script, parameters, ..
+        } => Some((connection.clone(), script.clone(), parameters.iter().map(|p| p.name.clone()).collect())),
+        _ => None,
+    });
+    let mut declared: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for (connection, script, names) in crate::endpoint::sql_script_uses(endpoint_tree, method_case).into_iter().chain(verifier_uses) {
+        declared.entry(sql_root.join(connection).join(script)).or_default().extend(names);
+    }
+
+    for script_path in sql_script_files(&sql_root) {
         let Ok(contents) = std::fs::read_to_string(&script_path) else { continue };
-        for name in crate::sql::truncated_placeholder_names(&contents) {
+        // Scripts live under `sql/<connection>/`, and the connection's driver decides what counts as a comment or literal.
+        let connection = script_path.strip_prefix(&sql_root).ok().and_then(|p| p.components().next());
+        let dialect = connection
+            .and_then(|c| c.as_os_str().to_str())
+            .and_then(|name| config.connections.get(name))
+            .map_or(&Dialect::STANDARD, |c| Dialect::for_driver(&c.driver));
+
+        let truncated = crate::sql::truncated_placeholder_names(&contents, dialect);
+        for name in &truncated {
             out.failure(
                 "sql",
                 format!(
@@ -436,9 +469,22 @@ async fn validate_api_lines(root: &Path, opts: ValidateOptions, out: &mut Lines)
             );
             out.with_file(script_path.display().to_string());
         }
-    }
 
-    Ok(())
+        let Some(declared) = declared.get(&script_path) else { continue };
+        for name in crate::sql::placeholder_names(&contents, dialect) {
+            if declared.contains(name) || truncated.iter().any(|t| t == name) {
+                continue;
+            }
+            out.failure(
+                "sql",
+                format!(
+                    "{}: placeholder ':{name}' is not in the \"parameters\" of any source or verifier that uses this script, so it binds as NULL",
+                    script_path.display()
+                ),
+            );
+            out.with_file(script_path.display().to_string());
+        }
+    }
 }
 
 /// The `connections:` section. Every settings problem is reported whether or not connections are opened; with checks
@@ -812,6 +858,59 @@ mod tests {
         fs::write(root.join("api/datasources/sql/db/query.sql"), "SELECT * FROM cars WHERE id = :id").unwrap();
 
         assert_eq!(validate_api(&root).await, 0);
+    }
+
+    /// A project whose one endpoint and one verifier each use a script, so the declared-parameter check has both kinds.
+    fn project_with_scripts(endpoint_script: &str, verifier_script: &str) -> PathBuf {
+        let root = temp_project();
+        write_minimal_openapi(&root);
+        for dir in ["api/config", "api/datasources/sql/db", "api/datasources/endpoints/cars", "api/security/verifiers"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("api/datasources/sql/db/query.sql"), endpoint_script).unwrap();
+        fs::write(root.join("api/datasources/sql/db/verify.sql"), verifier_script).unwrap();
+        fs::write(
+            root.join("api/datasources/endpoints/cars/endpoint.get.json"),
+            r#"{ "operationId": "listCars", "sources": { "cars": { "type": "sql", "connection": "db", "script": "query.sql",
+                 "parameters": [{ "name": "maker", "from": "query.maker" }] } }, "response": {} }"#,
+        )
+        .unwrap();
+        fs::write(root.join("api/security/schemes.json"), r#"{ "apiKey": { "verifier": "key.json" } }"#).unwrap();
+        fs::write(
+            root.join("api/security/verifiers/key.json"),
+            r#"{ "type": "sql", "connection": "db", "script": "verify.sql",
+                 "parameters": [{ "name": "key", "from": "header.X-Api-Key" }], "validIf": "result.active = true" }"#,
+        )
+        .unwrap();
+        root
+    }
+
+    async fn sql_problems(root: &Path) -> Vec<String> {
+        let report = validate_report(root, ValidateOptions { check_connections: false }).await;
+        assert!(report.fatal.is_none(), "the fixture must load, or nothing is checked");
+        report.lines.into_iter().filter(|line| line.section == "sql").map(|line| line.message).collect()
+    }
+
+    #[tokio::test]
+    async fn validate_reports_a_placeholder_that_nothing_using_the_script_declares() {
+        let root = project_with_scripts("SELECT * FROM cars WHERE maker = :maker AND model = :modle", "SELECT active FROM keys WHERE k = :kye");
+
+        let problems = sql_problems(&root).await;
+
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("':modle'")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("':kye'")), "{problems:?}");
+    }
+
+    #[tokio::test]
+    async fn validate_ignores_placeholder_lookalikes_in_comments_and_literals() {
+        let root = project_with_scripts(
+            "-- was :old
+SELECT 'HH24:MI' FROM cars WHERE maker = :maker /* :gone */",
+            "SELECT active FROM keys WHERE k = :key -- :é",
+        );
+
+        assert_eq!(sql_problems(&root).await, Vec::<String>::new());
     }
 
     #[tokio::test]

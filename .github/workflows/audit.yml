@@ -1,0 +1,30 @@
+name: Audit
+
+# Fails on any known vulnerability in Cargo.lock. A separate workflow from CI
+# so it has its own schedule (an advisory published between pushes still shows
+# up) and no path filter. Accepted advisories, with reasons, are listed in
+# .cargo/audit.toml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo install cargo-audit --locked
+
+      - run: cargo audit

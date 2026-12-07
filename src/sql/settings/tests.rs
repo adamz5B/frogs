@@ -985,6 +985,28 @@ fn an_explicit_tls_block_with_a_client_cert_or_key_in_the_environment_is_refused
 }
 
 #[test]
+fn a_pghostaddr_address_is_refused_with_or_without_a_tls_block() {
+    for json in [pg_with(r#""user": "u""#), pg_with(r#""tls": { "mode": "verify-full" }"#)] {
+        for address in ["10.0.0.9", "::1"] {
+            let problems = resolve(&json, CheckScope::Full, &env_of(&[("PGHOSTADDR", address)])).err().expect("must be refused");
+            assert!(problems.iter().any(|p| p.contains("PGHOSTADDR")), "{problems:?}");
+            assert!(!problems.iter().any(|p| p.contains(address)), "the value is never printed");
+        }
+    }
+}
+
+/// sqlx ignores a value that isn't an IP address, so frogs has nothing to refuse.
+#[test]
+fn a_pghostaddr_that_sqlx_would_ignore_is_accepted() {
+    for value in ["", "db.internal"] {
+        assert!(
+            resolve(&pg_with(r#""user": "u""#), CheckScope::Full, &env_of(&[("PGHOSTADDR", value)])).is_ok(),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
 fn client_cert_variables_without_a_tls_block_are_noted_not_refused() {
     let resolved = resolve(
         &pg_with(r#""user": "u""#),

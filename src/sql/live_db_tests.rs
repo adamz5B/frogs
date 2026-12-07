@@ -155,7 +155,7 @@ mod postgres_live {
         let escaped = special_password.replace('\'', "''");
         let admin_pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.expect("admin connection");
         let _ = sqlx::query("DROP ROLE IF EXISTS frogs_pw_special").execute(&admin_pool).await;
-        sqlx::query(&format!("CREATE ROLE frogs_pw_special LOGIN PASSWORD '{escaped}'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE ROLE frogs_pw_special LOGIN PASSWORD '{escaped}'")))
             .execute(&admin_pool)
             .await
             .expect("create role");
@@ -283,11 +283,11 @@ mod mysql_live {
         .await
         .expect("admin connection");
         let _ = sqlx::query("DROP USER IF EXISTS 'frogs_pw_special'@'%'").execute(&pool).await;
-        sqlx::query(&format!("CREATE USER 'frogs_pw_special'@'%' IDENTIFIED BY '{escaped}'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE USER 'frogs_pw_special'@'%' IDENTIFIED BY '{escaped}'")))
             .execute(&pool)
             .await
             .expect("create user");
-        sqlx::query(&format!("GRANT ALL ON `{}`.* TO 'frogs_pw_special'@'%'", a.database))
+        sqlx::query(sqlx::AssertSqlSafe(format!("GRANT ALL ON `{}`.* TO 'frogs_pw_special'@'%'", a.database)))
             .execute(&pool)
             .await
             .expect("grant");

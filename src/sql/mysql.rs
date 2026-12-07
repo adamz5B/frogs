@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::{Column, Row, TypeInfo};
 
+use super::scan::Piece;
 use super::settings::{DbTlsMode, NetworkSettings, Redactor};
 use super::{SqlDriver, SqlError, SqlRow, SqlValue, sql_value_to_json};
 
@@ -56,10 +57,15 @@ pub(crate) fn connection_options(settings: &NetworkSettings) -> MySqlConnectOpti
 
 #[async_trait]
 impl SqlDriver for MySqlDriver {
+    fn dialect(&self) -> &'static super::Dialect {
+        &super::Dialect::MYSQL
+    }
+
     async fn query(&self, script: &str, params: &HashMap<String, SqlValue>) -> Result<Vec<SqlRow>, SqlError> {
         let (translated, order) = translate_named_params(script);
 
-        let mut query = sqlx::query(&translated);
+        // `translated` is the project's own script file with placeholders rewritten; request values are only ever bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(translated));
         for name in &order {
             let value = params.get(name).cloned().unwrap_or(SqlValue::Null);
             query = match value {
@@ -109,30 +115,15 @@ fn classify_query_error(e: sqlx::Error, redactor: &Redactor) -> SqlError {
 fn translate_named_params(script: &str) -> (String, Vec<String>) {
     let mut output = String::with_capacity(script.len());
     let mut order: Vec<String> = Vec::new();
-    let mut chars = script.char_indices().peekable();
 
-    while let Some((i, c)) = chars.next() {
-        if c == ':' {
-            if chars.peek().map(|&(_, next)| next) == Some(':') {
-                chars.next();
-                output.push_str("::");
-                continue;
-            }
-            // `i` is the colon, which is ASCII, so `i + 1` is always a
-            // character boundary. The scan itself never advances by raw index:
-            // the only way forward is `chars.next()`, so no index arithmetic
-            // can stall the loop or land mid-character.
-            if let Some((name, end)) = super::ascii_param_name_at(script, i + 1) {
+    for piece in super::scan::scan(script, &super::Dialect::MYSQL) {
+        match piece {
+            Piece::Verbatim(text) => output.push_str(text),
+            Piece::Param(name) => {
                 output.push('?');
                 order.push(name.to_string());
-                while chars.peek().is_some_and(|&(j, _)| j < end) {
-                    chars.next();
-                }
-                continue;
             }
         }
-
-        output.push(c);
     }
 
     (output, order)
@@ -346,6 +337,29 @@ mod tests {
         )
         .expect_err("an unset passwordEnv must be refused");
         assert!(problems.iter().any(|p| p.contains("FROGS_TEST_MYSQL_PASSWORD_DEFINITELY_UNSET")));
+    }
+
+    /// Only `:a` is code: the server must see every other `:b` untouched, and ask for no value for it.
+    #[tokio::test]
+    #[ignore]
+    async fn a_live_query_ignores_colon_names_in_literals_and_comments() {
+        let url = std::env::var("DATABASE_URL_TEST_MYSQL").expect("set DATABASE_URL_TEST_MYSQL to a reachable MySQL/MariaDB connection string to run this test");
+        let pool = sqlx::MySqlPool::connect(&url).await.expect("failed to connect");
+        let driver = MySqlDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
+        let params = HashMap::from([("a".to_string(), SqlValue::Text("first".to_string()))]);
+
+        let rows = driver
+            .query(
+                "-- :b\n# :b\nSELECT /* :b */ 'x:b' AS lit, 1 AS `weird:b` FROM DUAL WHERE :a = 'first' AND 'it\\'s :b' <> ''",
+                &params,
+            )
+            .await
+            .expect("only `:a` is a placeholder");
+
+        assert_eq!(rows[0].get("lit"), Some(&SqlValue::Text("x:b".to_string())));
     }
 
     /// Real round-trip test against a live MySQL/MariaDB instance — not run

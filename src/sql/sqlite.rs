@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use sqlx::sqlite::{SqliteColumn, SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
+use super::scan::Piece;
 use super::{SqlDriver, SqlError, SqlRow, SqlValue, sql_value_to_json};
 use crate::config::ConnectionConfig;
 
@@ -47,10 +48,15 @@ impl SqliteDriver {
 
 #[async_trait]
 impl SqlDriver for SqliteDriver {
+    fn dialect(&self) -> &'static super::Dialect {
+        &super::Dialect::SQLITE
+    }
+
     async fn query(&self, script: &str, params: &HashMap<String, SqlValue>) -> Result<Vec<SqlRow>, SqlError> {
         let (translated, order) = translate_named_params(script);
 
-        let mut query = sqlx::query(&translated);
+        // `translated` is the project's own script file with placeholders rewritten; request values are only ever bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(translated));
         for name in &order {
             let value = params.get(name).cloned().unwrap_or(SqlValue::Null);
             query = match value {
@@ -101,30 +107,15 @@ fn classify_query_error(e: sqlx::Error) -> SqlError {
 fn translate_named_params(script: &str) -> (String, Vec<String>) {
     let mut output = String::with_capacity(script.len());
     let mut order: Vec<String> = Vec::new();
-    let mut chars = script.char_indices().peekable();
 
-    while let Some((i, c)) = chars.next() {
-        if c == ':' {
-            if chars.peek().map(|&(_, next)| next) == Some(':') {
-                chars.next();
-                output.push_str("::");
-                continue;
-            }
-            // `i` is the colon, which is ASCII, so `i + 1` is always a
-            // character boundary. The scan itself never advances by raw index:
-            // the only way forward is `chars.next()`, so no index arithmetic
-            // can stall the loop or land mid-character.
-            if let Some((name, end)) = super::ascii_param_name_at(script, i + 1) {
+    for piece in super::scan::scan(script, &super::Dialect::SQLITE) {
+        match piece {
+            Piece::Verbatim(text) => output.push_str(text),
+            Piece::Param(name) => {
                 output.push('?');
                 order.push(name.to_string());
-                while chars.peek().is_some_and(|&(j, _)| j < end) {
-                    chars.next();
-                }
-                continue;
             }
         }
-
-        output.push(c);
     }
 
     (output, order)
@@ -202,6 +193,31 @@ mod tests {
             driver: "sqlite".to_string(),
             settings,
         }
+    }
+
+    /// Each `?` is its own positional bind here, so a placeholder taken out of a comment or literal used to shift every
+    /// later value into the wrong column.
+    #[tokio::test]
+    async fn a_colon_name_in_a_comment_or_literal_does_not_shift_later_binds() {
+        let driver = SqliteDriver::connect(&memory_config()).await.unwrap();
+        let params = HashMap::from([
+            ("a".to_string(), SqlValue::Text("first".to_string())),
+            ("b".to_string(), SqlValue::Text("second".to_string())),
+        ]);
+
+        let rows = driver
+            .query(
+                "-- filter by :b
+SELECT /* :b */ 'x:b' AS lit, :a AS a, :b AS b, 1 AS \"weird:b\", 2 AS [also:b], 3 AS `and:b`",
+                &params,
+            )
+            .await
+            .expect("only the two placeholders in code are bound");
+
+        assert_eq!(rows[0].get("lit"), Some(&SqlValue::Text("x:b".to_string())));
+        assert_eq!(rows[0].get("a"), Some(&SqlValue::Text("first".to_string())));
+        assert_eq!(rows[0].get("b"), Some(&SqlValue::Text("second".to_string())));
+        assert!(rows[0].contains_key("weird:b") && rows[0].contains_key("also:b") && rows[0].contains_key("and:b"));
     }
 
     /// A real round-trip test, not `#[ignore]`d — unlike Postgres, an

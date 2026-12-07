@@ -37,7 +37,7 @@ tracing-appender = "0.2"
 # `sqlite` is a base feature, not optional/toggleable — every build always
 # carries the SQLite driver (see `[features]` below for why). `postgres`
 # remains the only opt-in sub-feature, added on top by that feature.
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "chrono",
     "sqlite",
@@ -177,7 +177,9 @@ default = ["postgres"]
 # meant "both."
 postgres = ["sqlx/postgres", "sqlx/tls-rustls"]
 # Opt-in, same all-rustls TLS posture as `postgres` above.
-mysql = ["sqlx/mysql", "sqlx/tls-rustls"]
+# `mysql-rsa` keeps password login working on a connection without TLS (`caching_sha2_password` and
+# `sha256_password` encrypt the password with the server's public key there).
+mysql = ["sqlx/mysql", "sqlx/mysql-rsa", "sqlx/tls-rustls"]
 # Opt-in, not in `default` — pulls in `tiberius`/`deadpool` instead of an
 # sqlx adapter (see those dependencies' own comment above for why).
 mssql = ["dep:tiberius", "dep:deadpool", "dep:tokio-util"]

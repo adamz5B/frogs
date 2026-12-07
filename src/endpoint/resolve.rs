@@ -771,7 +771,7 @@ async fn run_sql_source(
     // process without an operator being able to fix it without a redeploy.
     // `frogs validate` is the loud, actionable report for the same check.
     if !script_contents.is_ascii() {
-        let truncated = crate::sql::truncated_placeholder_names(&script_contents);
+        let truncated = crate::sql::truncated_placeholder_names(&script_contents, driver.dialect());
         if !truncated.is_empty() {
             tracing::debug!(
                 script = %script_path.display(),

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{Column, Row, TypeInfo};
 
+use super::scan::Piece;
 use super::settings::{DbTlsMode, NetworkSettings, Redactor};
 use super::{SqlDriver, SqlError, SqlRow, SqlValue};
 
@@ -86,10 +87,15 @@ pub(crate) fn pg_ssl_mode_name(mode: PgSslMode) -> &'static str {
 
 #[async_trait]
 impl SqlDriver for PostgresDriver {
+    fn dialect(&self) -> &'static super::Dialect {
+        &super::Dialect::POSTGRES
+    }
+
     async fn query(&self, script: &str, params: &HashMap<String, SqlValue>) -> Result<Vec<SqlRow>, SqlError> {
         let (translated, param_order) = translate_named_params(script);
 
-        let mut query = sqlx::query(&translated);
+        // `translated` is the project's own script file with placeholders rewritten; request values are only ever bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(translated));
         for name in &param_order {
             let value = params.get(name).cloned().unwrap_or(SqlValue::Null);
             query = match value {
@@ -164,26 +170,16 @@ fn bind_array<'q>(
 /// rewritten SQL plus which parameter name each positional slot binds —
 /// a repeated `:name` reuses the same `$N`. Postgres's `::type` cast
 /// operator is recognized and left alone rather than misread as a param
-/// named `type`. This is a plain textual scan, not a SQL parser — script
-/// files are trusted, hand-authored config, not untrusted input, so that's
-/// an intentional scope limit rather than an oversight.
+/// named `type`. Literals, quoted identifiers and comments are left alone
+/// (see `scan`, which is a lexical scan, not a SQL parser).
 fn translate_named_params(script: &str) -> (String, Vec<String>) {
     let mut output = String::with_capacity(script.len());
     let mut order: Vec<String> = Vec::new();
-    let mut chars = script.char_indices().peekable();
 
-    while let Some((i, c)) = chars.next() {
-        if c == ':' {
-            if chars.peek().map(|&(_, next)| next) == Some(':') {
-                chars.next();
-                output.push_str("::");
-                continue;
-            }
-            // `i` is the colon, which is ASCII, so `i + 1` is always a
-            // character boundary. The scan itself never advances by raw index:
-            // the only way forward is `chars.next()`, so no index arithmetic
-            // can stall the loop or land mid-character.
-            if let Some((name, end)) = super::ascii_param_name_at(script, i + 1) {
+    for piece in super::scan::scan(script, &super::Dialect::POSTGRES) {
+        match piece {
+            Piece::Verbatim(text) => output.push_str(text),
+            Piece::Param(name) => {
                 let position = match order.iter().position(|n| n == name) {
                     Some(pos) => pos + 1,
                     None => {
@@ -193,14 +189,8 @@ fn translate_named_params(script: &str) -> (String, Vec<String>) {
                 };
                 output.push('$');
                 output.push_str(&position.to_string());
-                while chars.peek().is_some_and(|&(j, _)| j < end) {
-                    chars.next();
-                }
-                continue;
             }
         }
-
-        output.push(c);
     }
 
     (output, order)
@@ -402,6 +392,26 @@ mod tests {
         )
         .expect_err("an unset passwordEnv must be refused");
         assert!(problems.iter().any(|p| p.contains("FROGS_TEST_PG_PASSWORD_DEFINITELY_UNSET")));
+    }
+
+    /// Only `:a` is code: the server must see every other `:b` untouched, and ask for no value for it.
+    #[tokio::test]
+    #[ignore]
+    async fn a_live_query_ignores_colon_names_in_literals_and_comments() {
+        let url = std::env::var("DATABASE_URL_TEST").expect("set DATABASE_URL_TEST to a reachable Postgres connection string to run this test");
+        let pool = sqlx::PgPool::connect(&url).await.expect("failed to connect");
+        let driver = PostgresDriver {
+            pool,
+            redactor: Redactor::none(),
+        };
+        let params = HashMap::from([("a".to_string(), SqlValue::Text("first".to_string()))]);
+
+        let rows = driver
+            .query("-- :b\nSELECT /* :b /* :b */ :b */ 'x:b' AS lit WHERE :a = 'first' AND $$y:b$$ <> E'\\':b'", &params)
+            .await
+            .expect("only `:a` is a placeholder");
+
+        assert_eq!(rows[0].get("lit"), Some(&SqlValue::Text("x:b".to_string())));
     }
 
     /// Real round-trip test against a live Postgres instance — not run by

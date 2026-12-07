@@ -1,0 +1,14 @@
+# Read by `cargo audit`, locally and in .github/workflows/audit.yml. Every entry
+# needs a reason; remove it once the crate is gone or fixed.
+[advisories]
+ignore = [
+    # chrono: unmaintained, no known vulnerability. A direct dependency, also
+    # used by sqlx; replacing it is a project of its own.
+    "RUSTSEC-2026-0543",
+    # rustls-pemfile: unmaintained, no known vulnerability. Only reached through
+    # oracle-rs (the opt-in `oracle` feature).
+    "RUSTSEC-2025-0134",
+    # unsafe-libyaml: unmaintained, no known vulnerability. Reached through
+    # serde_yaml, which parses openapi.yaml.
+    "RUSTSEC-2024-0449",
+]
